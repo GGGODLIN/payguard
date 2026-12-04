@@ -28,15 +28,6 @@ interface OracleCaseShadow {
   outboundDialSpawnedForVersion: Set<number>;
 }
 
-interface OracleVerdict {
-  p1DirectionLock: boolean;
-  p2TerminalMonotonicity: boolean;
-  p3NoStaleMutation: boolean;
-  p4PrivacyIsolation: boolean;
-  p5BoundedOutbound: boolean;
-  p6FailClosedLockout: boolean;
-}
-
 function evaluateStepOracle(params: {
   action: Action;
   prevRecord: CaseRecord;
@@ -49,7 +40,7 @@ function evaluateStepOracle(params: {
   llmForwardedText: string | null;
   newReceipts: DiagnosticReceipt[];
   triggeredLockoutFailure: boolean;
-}): OracleVerdict {
+}) {
   const {
     prevRecord,
     nextRecord,

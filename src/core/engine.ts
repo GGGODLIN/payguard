@@ -62,13 +62,6 @@ interface ReceiptRow {
   created_at: string;
 }
 
-const CLOSED_PHASES: ReadonlySet<AttemptPhase> = new Set([
-  "COMPLETED_APPROVED",
-  "COMPLETED_FROZEN",
-  "DEFERRED_LATER",
-  "INTERRUPTED",
-]);
-
 function mapCaseRow(row: CaseRow): CaseRecord {
   return {
     id: row.id,
@@ -353,9 +346,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     }
     if (
       row.state !== "CALLBACK_IN_PROGRESS" ||
-      attemptVersion !== row.current_attempt_version ||
-      row.active_phase === null ||
-      CLOSED_PHASES.has(row.active_phase)
+      attemptVersion !== row.current_attempt_version
     ) {
       insertReceipt({
         caseId,
