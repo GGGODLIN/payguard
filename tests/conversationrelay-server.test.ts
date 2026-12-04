@@ -1,0 +1,310 @@
+import { afterEach, describe, expect, test } from "vitest";
+import twilio from "twilio";
+import WebSocket from "ws";
+import { createPayGuardEngine } from "../src/core/engine.js";
+import type { CasePublicFacts, CreateCaseInput } from "../src/core/types.js";
+import { createPayGuardServer, type LlmAdapter } from "../src/twilio/server.js";
+
+const SYNTHETIC_AUTH_TOKEN = "sk-synthetic-twilio-auth-token-only";
+const SYNTHETIC_PIN = "4829";
+
+const SAMPLE_CASE: CreateCaseInput = {
+  id: "case-cr-101",
+  sessionId: "sess-cr",
+  vendorName: "Northstar Freight LLC",
+  invoiceId: "INV-2026-8841",
+  amountUsd: "$48,500.00",
+  oldBankLast4: "1104",
+  newBankLast4: "9927",
+  requesterName: "Alex Rivera",
+  verificationPin: SYNTHETIC_PIN,
+  callbackTarget: "client:sess-cr",
+};
+
+function signTwilio(url: string, params: Record<string, string> = {}): string {
+  return twilio.getExpectedTwilioSignature(SYNTHETIC_AUTH_TOKEN, url, params);
+}
+
+function collectMessages(ws: WebSocket): Array<Record<string, unknown>> {
+  const received: Array<Record<string, unknown>> = [];
+  ws.on("message", (raw) => {
+    received.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+  });
+  return received;
+}
+
+async function waitForCount(
+  arr: Array<Record<string, unknown>>,
+  minCount: number,
+  timeoutMs = 2000,
+): Promise<void> {
+  const start = Date.now();
+  while (arr.length < minCount) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`Timed out waiting for ${minCount} WS messages (got ${arr.length})`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interrupt Resume & LLM Fallback", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startTestServer(llmAdapter: LlmAdapter, llmTimeoutMs = 800) {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    engine.createCase(SAMPLE_CASE);
+    let baseUrl = "";
+    const app = createPayGuardServer({
+      engine,
+      twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
+      publicBaseUrl: "http://127.0.0.1",
+      llmAdapter,
+      llmTimeoutMs,
+    });
+    const address = await app.listen({ port: 0, host: "127.0.0.1" });
+    baseUrl = address;
+    cleanups.push(async () => {
+      await app.close();
+      engine.close();
+    });
+    return { app, engine, baseUrl };
+  }
+
+  test("both HTTP /twiml (inbound & outbound) and WS /ws enforce identical X-Twilio-Signature validation with 403 and diagnostic verdict", async () => {
+    const llm: LlmAdapter = { answer: async () => "ok" };
+    const { app, engine, baseUrl } = await startTestServer(llm);
+
+    // 1. Missing/forged signature on /twiml/inbound -> 403
+    const badInbound = await app.inject({
+      method: "POST",
+      url: "/twiml/inbound",
+      payload: { CallSid: "CA_BAD_IN", From: "+14155550101" },
+      headers: { "x-twilio-signature": "forged-sig" },
+    });
+    expect(badInbound.statusCode).toBe(403);
+
+    // 2. Valid signature on /twiml/inbound -> 200 Direction Lock TwiML
+    const inboundUrl = `http://127.0.0.1/twiml/inbound`;
+    const inboundParams = { CallSid: "CA_GOOD_IN", From: "+14155550101" };
+    const goodInbound = await app.inject({
+      method: "POST",
+      url: "/twiml/inbound",
+      payload: inboundParams,
+      headers: { "x-twilio-signature": signTwilio(inboundUrl, inboundParams) },
+    });
+    expect(goodInbound.statusCode).toBe(200);
+    expect(goodInbound.body).toContain("<Response>");
+    expect(goodInbound.body.toLowerCase()).toContain("inbound");
+
+    // 3. Forged signature on /twiml/outbound -> 403
+    const badOutbound = await app.inject({
+      method: "POST",
+      url: "/twiml/outbound?caseId=case-cr-101&attemptVersion=1",
+      payload: { CallSid: "CA_BAD_OUT" },
+      headers: { "x-twilio-signature": "invalid-sig" },
+    });
+    expect(badOutbound.statusCode).toBe(403);
+
+    // 4. Forged signature on WS /ws upgrade -> rejected with 403
+    const wsUrl = `${baseUrl.replace("http://", "ws://")}/ws?caseId=case-cr-101&attemptVersion=1`;
+    const wsStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, {
+        headers: { "x-twilio-signature": "invalid-ws-sig" },
+      });
+      ws.on("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+      });
+      ws.on("open", () => {
+        ws.close();
+        resolve(101);
+      });
+      ws.on("error", (err) => {
+        if (!err.message.includes("403")) reject(err);
+      });
+    });
+    expect(wsStatus).toBe(403);
+
+    // Diagnostic receipts recorded signature rejections without leaking Auth Token
+    const sigReceipts = engine.listReceipts().filter((r) => r.category === "SIGNATURE_CHECK");
+    expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "http_twiml")).toBe(true);
+    expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "ws_upgrade")).toBe(true);
+    expect(JSON.stringify(sigReceipts).includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
+  });
+
+  test("outbound /twiml includes ConversationRelay hints and WS setup emits uninterruptible warning, consent gate, and adapter-isolated chunk interrupt resume", async () => {
+    const llm: LlmAdapter = {
+      answer: async (facts: CasePublicFacts) =>
+        `Invoice ${facts.invoiceId} is for ${facts.amountUsd} from ${facts.vendorName}.`,
+    };
+    const { app, engine, baseUrl } = await startTestServer(llm);
+
+    const intent = engine.initiateOutbound("case-cr-101");
+    expect(intent.ok).toBe(true);
+    const v = intent.attemptVersion!;
+
+    const outboundPath = `/twiml/outbound?caseId=case-cr-101&attemptVersion=${v}`;
+    const outboundParams = { CallSid: "CA_OUT_01" };
+    const twimlRes = await app.inject({
+      method: "POST",
+      url: outboundPath,
+      payload: outboundParams,
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${outboundPath}`, outboundParams) },
+    });
+    expect(twimlRes.statusCode).toBe(200);
+    expect(twimlRes.body).toContain("<ConversationRelay");
+    expect(twimlRes.body).toContain("Northstar Freight LLC");
+    expect(twimlRes.body).toContain("INV-2026-8841");
+
+    const wsPath = `/ws?caseId=case-cr-101&attemptVersion=${v}`;
+    const wsUrl = `${baseUrl.replace("http://", "ws://")}${wsPath}`;
+    const ws = new WebSocket(wsUrl, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${wsPath}`) },
+    });
+    const msgs = collectMessages(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+
+    // Send ConversationRelay setup
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_OUT_01" }));
+    await waitForCount(msgs, 2);
+
+    // Must include uninterruptible safety warning (interruptible: false) & caller/case identification
+    const uninterruptibleMsg = msgs.find((m) => m.type === "text" && m.interruptible === false);
+    expect(uninterruptibleMsg).toBeDefined();
+    expect(String(msgs.map((m) => m.token).join(" "))).toContain("case-cr-101");
+
+    // Grant consent with DTMF 1 -> emits readout chunks
+    const beforeConsent = msgs.length;
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await waitForCount(msgs, beforeConsent + 1);
+
+    // Unambiguous interrupt after chunk 0 completed -> advances cursor cleanly to chunk 1
+    ws.send(
+      JSON.stringify({
+        type: "interrupt",
+        utteranceUntilInterrupt:
+          "Verification details for Northstar Freight LLC, invoice INV-2026-8841.",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
+
+    // Ambiguous / empty interrupt -> cleanly preserves chunk 1 (replay current chunk, no crash)
+    ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "" }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
+
+    await new Promise<void>((resolve) => {
+      ws.once("close", () => resolve());
+      ws.close();
+    });
+  });
+
+  test("LLM timeout (>800ms) or error emits deterministic scripted fallback without dead air, and GREETING_CONSENT/PIN_ENTRY isolate speech and digits from LLM and logs", async () => {
+    const llmCalls: Array<{ prompt: string; factsJson: string }> = [];
+    let mode: "slow" | "error" | "ok" = "slow";
+    const llm: LlmAdapter = {
+      answer: async (facts, userPrompt, signal) => {
+        llmCalls.push({ prompt: userPrompt, factsJson: JSON.stringify(facts) });
+        if (mode === "error") {
+          throw new Error("upstream 503");
+        }
+        if (mode === "slow") {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 400);
+            signal.addEventListener("abort", () => {
+              clearTimeout(t);
+              reject(new Error("aborted"));
+            });
+          });
+        }
+        return `Verified amount is ${facts.amountUsd}.`;
+      },
+    };
+
+    // Use 80ms timeout in test to verify timeout budget enforcement quickly while honoring configurable default 800ms
+    const { engine, baseUrl } = await startTestServer(llm, 80);
+    const intent = engine.initiateOutbound("case-cr-101");
+    const v = intent.attemptVersion!;
+    const wsPath = `/ws?caseId=case-cr-101&attemptVersion=${v}`;
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${wsPath}`) },
+    });
+    const msgs = collectMessages(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_LLM_01" }));
+    await waitForCount(msgs, 2);
+
+    // Pre-consent speech MUST NOT reach LLM
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "PRE_CONSENT_SECRET_SPEECH" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(llmCalls).toHaveLength(0);
+
+    // Consent granted -> trigger slow LLM timeout -> must receive deterministic fallback with case facts
+    const beforeConsent = msgs.length;
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await waitForCount(msgs, beforeConsent + 1);
+
+    const beforeSlow = msgs.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "What is the invoice amount?" }));
+    await waitForCount(msgs, beforeSlow + 1);
+    const fallbackText = String(msgs[beforeSlow]?.token ?? "");
+    expect(fallbackText).toContain("$48,500.00");
+    expect(fallbackText).toContain("INV-2026-8841");
+
+    // Also verify LLM error path produces deterministic scripted fallback
+    mode = "error";
+    const beforeError = msgs.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Who requested this?" }));
+    await waitForCount(msgs, beforeError + 1);
+    expect(String(msgs[beforeError]?.token ?? "")).toContain("INV-2026-8841");
+
+    // Enter PIN_ENTRY -> speech during PIN_ENTRY MUST NOT reach LLM, and 4-digit PIN completes APPROVED
+    const beforePin = msgs.length;
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await waitForCount(msgs, beforePin + 1);
+
+    const llmCallsBeforePin = llmCalls.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "PIN_PHASE_SECRET_SPEECH_4829" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(llmCalls.length).toBe(llmCallsBeforePin);
+
+    const beforeApprove = msgs.length;
+    for (const d of ["4", "8", "2", "9"]) {
+      ws.send(JSON.stringify({ type: "dtmf", digit: d }));
+    }
+    await waitForCount(msgs, beforeApprove + 2);
+    expect(msgs.some((m) => m.type === "end")).toBe(true);
+    expect(engine.getCase("case-cr-101")?.state).toBe("APPROVED");
+
+    // Positive control + redaction verification
+    const receipts = engine.listReceipts({ caseId: "case-cr-101" });
+    expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.verdict === "match")).toBe(true);
+    expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "TIMEOUT_FALLBACK")).toBe(true);
+    expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "ERROR_FALLBACK")).toBe(true);
+
+    const allPayloads = JSON.stringify({ llmCalls, receipts });
+    expect(allPayloads.includes(SYNTHETIC_PIN)).toBe(false);
+    expect(allPayloads.includes("PRE_CONSENT_SECRET_SPEECH")).toBe(false);
+    expect(allPayloads.includes("PIN_PHASE_SECRET_SPEECH_4829")).toBe(false);
+    expect(allPayloads.includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
+
+    await new Promise<void>((resolve) => {
+      ws.once("close", () => resolve());
+      ws.close();
+    });
+  });
+});
