@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ActiveFailureReason,
@@ -26,6 +26,17 @@ const MAX_INVALID_CONSENT_ATTEMPTS = 3;
 const MAX_FAILED_PIN_ATTEMPTS = 3;
 const PIN_LENGTH = 4;
 
+const VALID_ACTIVE_PHASES: ReadonlySet<string> = new Set([
+  "GREETING_CONSENT",
+  "ACTIVE_QA_AND_VERIFY",
+  "PIN_ENTRY",
+]);
+
+const VALID_ACTIVE_OUTBOUND_STATUSES: ReadonlySet<string> = new Set([
+  "INTENT_RECORDED",
+  "DIALING",
+]);
+
 interface CaseRow {
   id: string;
   session_id: string;
@@ -44,7 +55,7 @@ interface CaseRow {
   old_bank_last4: string;
   new_bank_last4: string;
   requester_name: string;
-  verification_pin: string;
+  verification_pin_mac: string;
   callback_target: string;
   created_at: string;
   updated_at: string;
@@ -60,6 +71,52 @@ interface ReceiptRow {
   verdict: string;
   details_json: string;
   created_at: string;
+}
+
+const ISO_8601_WITH_TZ =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+const TWILIO_WEBHOOK_FAILURE_REASONS: ReadonlySet<ActiveFailureReason> = new Set([
+  "no-answer",
+  "busy",
+  "failed",
+  "canceled",
+]);
+
+export function normalizeUtcTimestamp(iso: string): string {
+  const match = ISO_8601_WITH_TZ.exec(iso.trim());
+  if (!match) {
+    throw new Error(`Invalid ISO-8601 UTC/offset timestamp: ${iso}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new Error(`Invalid calendar/time component in timestamp: ${iso}`);
+  }
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    throw new Error(`Non-existent calendar date in timestamp: ${iso}`);
+  }
+  if (match[8] !== "Z") {
+    const tzHour = Number(match[10]);
+    const tzMin = Number(match[11]);
+    if (tzHour > 23 || tzMin > 59) {
+      throw new Error(`Invalid timezone offset in timestamp: ${iso}`);
+    }
+  }
+  const ms = Date.parse(iso.trim());
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid ISO-8601 UTC timestamp: ${iso}`);
+  }
+  return new Date(ms).toISOString();
 }
 
 function mapCaseRow(row: CaseRow): CaseRecord {
@@ -99,9 +156,13 @@ function toPublicFacts(row: CaseRow): CasePublicFacts {
   };
 }
 
-function constantTimePinMatch(candidate: string, expected: string): boolean {
-  const a = Buffer.from(candidate, "utf8");
-  const b = Buffer.from(expected, "utf8");
+function computePinMac(key: Buffer, caseId: string, pin: string): string {
+  return createHmac("sha256", key).update(`${caseId}:${pin}`).digest("hex");
+}
+
+function constantTimeHexMatch(candidateHex: string, expectedHex: string): boolean {
+  const a = Buffer.from(candidateHex, "utf8");
+  const b = Buffer.from(expectedHex, "utf8");
   if (a.length !== b.length) {
     return false;
   }
@@ -118,10 +179,31 @@ function attemptKey(caseId: string, attemptVersion: number): string {
 
 export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEngine {
   const db = new DatabaseSync(options.dbPath);
-  const now = options.now ?? (() => new Date().toISOString());
+  const rawNow = options.now ?? (() => new Date().toISOString());
+  const now = (): string => normalizeUtcTimestamp(rawNow());
   const totalChunks = options.totalChunks ?? 3;
+  const hmacKey: Buffer | null =
+    typeof options.pinHmacKey === "string"
+      ? Buffer.from(options.pinHmacKey, "utf8")
+      : options.pinHmacKey ??
+        (process.env.PAYGUARD_PIN_HMAC_KEY
+          ? Buffer.from(process.env.PAYGUARD_PIN_HMAC_KEY, "utf8")
+          : options.dbPath === ":memory:"
+            ? randomBytes(32)
+            : null);
+
+  function requireHmacKey(): Buffer {
+    if (!hmacKey) {
+      throw new Error(
+        "PAYGUARD_PIN_HMAC_KEY (or options.pinHmacKey) is required for file-backed SQLite databases",
+      );
+    }
+    return hmacKey;
+  }
+
   // In-memory only: raw DTMF PIN digits are never persisted to SQLite or logs.
   const pinBuffers = new Map<string, string>();
+  const inFlightDispatches = new Set<Promise<unknown>>();
 
   db.exec("PRAGMA busy_timeout = 5000;");
   if (options.dbPath !== ":memory:") {
@@ -146,7 +228,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       old_bank_last4 TEXT NOT NULL,
       new_bank_last4 TEXT NOT NULL,
       requester_name TEXT NOT NULL,
-      verification_pin TEXT NOT NULL,
+      verification_pin_mac TEXT NOT NULL,
       callback_target TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -176,7 +258,6 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
   `);
 
   function runInTransaction<T>(fn: () => T): T {
-    // Bounded retry guards against instantaneous SQLITE_BUSY under multi-connection WAL contention.
     const maxAttempts = 5;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let begun = false;
@@ -249,13 +330,14 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     }
     const id = input.id ?? `case-${randomUUID().slice(0, 8)}`;
     const sessionId = input.sessionId ?? "default";
+    const pinMac = computePinMac(requireHmacKey(), id, input.verificationPin);
     const ts = now();
     db.prepare(`
       INSERT INTO cases (
         id, session_id, state, current_attempt_version, active_phase, outbound_status,
         active_call_sid, active_chunk_id, failed_pin_attempts, invalid_consent_attempts,
         initiator_notice, vendor_name, invoice_id, amount_usd, old_bank_last4,
-        new_bank_last4, requester_name, verification_pin, callback_target,
+        new_bank_last4, requester_name, verification_pin_mac, callback_target,
         created_at, updated_at
       ) VALUES (?, ?, 'PENDING_CALLBACK', 0, NULL, NULL, NULL, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -267,7 +349,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       input.oldBankLast4,
       input.newBankLast4,
       input.requesterName,
-      input.verificationPin,
+      pinMac,
       input.callbackTarget,
       ts,
       ts,
@@ -315,23 +397,38 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     });
   }
 
-  function rejectStaleOrTerminal(
+  function isActiveRowCorrupted(row: CaseRow): boolean {
+    if (row.state !== "CALLBACK_IN_PROGRESS") return false;
+    const validPhase = row.active_phase !== null && VALID_ACTIVE_PHASES.has(row.active_phase);
+    const validOutbound =
+      row.outbound_status !== null && VALID_ACTIVE_OUTBOUND_STATUSES.has(row.outbound_status);
+    return !validPhase || !validOutbound;
+  }
+
+  function validateLiveCallGate(
     row: CaseRow | null,
     caseId: string,
     attemptVersion: number,
     stage: string,
+    opts: { requireDialing: boolean; callSid?: string; requireCallSidMatch?: boolean },
   ): {
+    status: "OK";
+    row: CaseRow;
+  } | {
+    status: "FROZEN_CORRUPTED";
+  } | {
+    status: "IGNORED";
     ignoredReason: "NOT_FOUND" | "TERMINAL_STATE" | "STALE_EVENT_IGNORED";
     caseState: CaseState | null;
     attemptPhase: AttemptPhase | null;
-  } | null {
+  } {
     if (!row) {
-      return { ignoredReason: "NOT_FOUND", caseState: null, attemptPhase: null };
+      return { status: "IGNORED", ignoredReason: "NOT_FOUND", caseState: null, attemptPhase: null };
     }
     if (isTerminalState(row.state)) {
       insertReceipt({
         caseId,
-        callSid: row.active_call_sid,
+        callSid: opts.callSid ?? row.active_call_sid,
         attemptVersion,
         category: "STALE_EVENT_IGNORED",
         stage,
@@ -339,18 +436,16 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         details: { currentState: row.state, currentVersion: row.current_attempt_version },
       });
       return {
+        status: "IGNORED",
         ignoredReason: "TERMINAL_STATE",
         caseState: row.state,
         attemptPhase: row.active_phase,
       };
     }
-    if (
-      row.state !== "CALLBACK_IN_PROGRESS" ||
-      attemptVersion !== row.current_attempt_version
-    ) {
+    if (row.state !== "CALLBACK_IN_PROGRESS" || attemptVersion !== row.current_attempt_version) {
       insertReceipt({
         caseId,
-        callSid: row.active_call_sid,
+        callSid: opts.callSid ?? row.active_call_sid,
         attemptVersion,
         category: "STALE_EVENT_IGNORED",
         stage,
@@ -362,12 +457,68 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         },
       });
       return {
+        status: "IGNORED",
         ignoredReason: "STALE_EVENT_IGNORED",
         caseState: row.state,
         attemptPhase: row.active_phase,
       };
     }
-    return null;
+    if (isActiveRowCorrupted(row)) {
+      freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", `${stage}:corrupted_state`, "corrupted_state");
+      return { status: "FROZEN_CORRUPTED" };
+    }
+    if (opts.requireDialing && (row.outbound_status !== "DIALING" || !row.active_call_sid)) {
+      insertReceipt({
+        caseId,
+        callSid: opts.callSid ?? row.active_call_sid,
+        attemptVersion,
+        category: "STALE_EVENT_IGNORED",
+        stage,
+        verdict: "OUTBOUND_NOT_DIALING",
+        details: { outboundStatus: row.outbound_status },
+      });
+      return {
+        status: "IGNORED",
+        ignoredReason: "STALE_EVENT_IGNORED",
+        caseState: row.state,
+        attemptPhase: row.active_phase,
+      };
+    }
+    if (opts.requireCallSidMatch && row.active_call_sid !== null && !opts.callSid) {
+      insertReceipt({
+        caseId,
+        callSid: null,
+        attemptVersion,
+        category: "STALE_EVENT_IGNORED",
+        stage,
+        verdict: "MISSING_CALL_SID",
+        details: { expectedCallSid: row.active_call_sid },
+      });
+      return {
+        status: "IGNORED",
+        ignoredReason: "STALE_EVENT_IGNORED",
+        caseState: row.state,
+        attemptPhase: row.active_phase,
+      };
+    }
+    if (opts.callSid !== undefined && row.active_call_sid !== null && opts.callSid !== row.active_call_sid) {
+      insertReceipt({
+        caseId,
+        callSid: opts.callSid,
+        attemptVersion,
+        category: "STALE_EVENT_IGNORED",
+        stage,
+        verdict: "CALL_SID_MISMATCH",
+        details: { expectedCallSid: row.active_call_sid },
+      });
+      return {
+        status: "IGNORED",
+        ignoredReason: "STALE_EVENT_IGNORED",
+        caseState: row.state,
+        attemptPhase: row.active_phase,
+      };
+    }
+    return { status: "OK", row };
   }
 
   return {
@@ -400,7 +551,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       }
       if (filter?.since) {
         clauses.push("created_at >= ?");
-        params.push(filter.since);
+        params.push(normalizeUtcTimestamp(filter.since));
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       const rows = db
@@ -542,16 +693,31 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     confirmOutboundDialed(caseId: string, attemptVersion: number, callSid: string): TransitionResult {
       return runInTransaction(() => {
         const row = getCaseRow(caseId);
-        const rejected = rejectStaleOrTerminal(row, caseId, attemptVersion, "confirm_outbound_dialed");
-        if (rejected) {
-          return { applied: false, ...rejected };
+        const gate = validateLiveCallGate(row, caseId, attemptVersion, "confirm_outbound_dialed", {
+          requireDialing: false,
+        });
+        if (gate.status === "FROZEN_CORRUPTED") {
+          return {
+            applied: true,
+            caseState: "FROZEN",
+            attemptPhase: "INTERRUPTED",
+            initiatorNotice: INITIATOR_FROZEN_NOTICE,
+          };
         }
-        if (!row || row.outbound_status !== "INTENT_RECORDED") {
+        if (gate.status === "IGNORED") {
+          return {
+            applied: false,
+            ignoredReason: gate.ignoredReason,
+            caseState: gate.caseState,
+            attemptPhase: gate.attemptPhase,
+          };
+        }
+        if (gate.row.outbound_status !== "INTENT_RECORDED" || !callSid.trim()) {
           return {
             applied: false,
             ignoredReason: "STALE_EVENT_IGNORED",
-            caseState: row?.state ?? null,
-            attemptPhase: row?.active_phase ?? null,
+            caseState: gate.row.state,
+            attemptPhase: gate.row.active_phase,
           };
         }
 
@@ -579,7 +745,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         return {
           applied: true,
           caseState: "CALLBACK_IN_PROGRESS",
-          attemptPhase: row.active_phase,
+          attemptPhase: gate.row.active_phase,
         };
       });
     },
@@ -651,23 +817,32 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       });
     },
 
-    handleDtmf(caseId: string, attemptVersion: number, digit: string): DtmfActionResult {
+    handleDtmf(caseId: string, attemptVersion: number, digit: string, callSid?: string): DtmfActionResult {
       return runInTransaction(() => {
-        const row = getCaseRow(caseId);
-        const rejected = rejectStaleOrTerminal(row, caseId, attemptVersion, "dtmf");
-        if (rejected) {
-          return { applied: false, promptAction: "NONE", ...rejected };
+        const gate = validateLiveCallGate(getCaseRow(caseId), caseId, attemptVersion, "dtmf", {
+          requireDialing: true,
+          callSid,
+        });
+        if (gate.status === "FROZEN_CORRUPTED") {
+          return {
+            applied: true,
+            caseState: "FROZEN",
+            attemptPhase: "INTERRUPTED",
+            initiatorNotice: INITIATOR_FROZEN_NOTICE,
+            promptAction: "FROZEN_NOTICE",
+          };
         }
-        if (!row) {
+        if (gate.status === "IGNORED") {
           return {
             applied: false,
-            ignoredReason: "NOT_FOUND",
-            caseState: null,
-            attemptPhase: null,
+            ignoredReason: gate.ignoredReason,
+            caseState: gate.caseState,
+            attemptPhase: gate.attemptPhase,
             promptAction: "NONE",
           };
         }
 
+        const row = gate.row;
         const cleanDigit = typeof digit === "string" ? digit.trim() : "";
         const ts = now();
 
@@ -720,11 +895,11 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           }
 
           const nextInvalid = row.invalid_consent_attempts + 1;
+          db.prepare(`
+            UPDATE cases SET invalid_consent_attempts = ?, updated_at = ?
+            WHERE id = ? AND current_attempt_version = ?
+          `).run(nextInvalid, ts, caseId, attemptVersion);
           if (nextInvalid >= MAX_INVALID_CONSENT_ATTEMPTS) {
-            db.prepare(`
-              UPDATE cases SET invalid_consent_attempts = ?, updated_at = ?
-              WHERE id = ? AND current_attempt_version = ?
-            `).run(nextInvalid, ts, caseId, attemptVersion);
             freezeActiveAttempt(row, attemptVersion, "COMPLETED_FROZEN", "consent_invalid_limit", "max_invalid_consent_digits");
             return {
               applied: true,
@@ -735,10 +910,6 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             };
           }
 
-          db.prepare(`
-            UPDATE cases SET invalid_consent_attempts = ?, updated_at = ?
-            WHERE id = ? AND current_attempt_version = ?
-          `).run(nextInvalid, ts, caseId, attemptVersion);
           return {
             applied: true,
             caseState: "CALLBACK_IN_PROGRESS",
@@ -830,8 +1001,8 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
               callSid: row.active_call_sid,
               attemptVersion,
               category: "DTMF_STAGE",
-              stage: "buffer_cleared",
-              verdict: "cleared",
+              stage: "parsed",
+              verdict: "buffer_cleared",
               details: { phase: "PIN_ENTRY" },
             });
             return {
@@ -893,6 +1064,15 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             verdict: "digit_buffered",
             details: { bufferedLength: currentBuf.length },
           });
+          insertReceipt({
+            caseId,
+            callSid: row.active_call_sid,
+            attemptVersion,
+            category: "DTMF_STAGE",
+            stage: "parsed",
+            verdict: "digit_accepted",
+            details: { bufferedLength: currentBuf.length },
+          });
 
           if (currentBuf.length < PIN_LENGTH) {
             pinBuffers.set(key, currentBuf);
@@ -904,9 +1084,9 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             };
           }
 
-          // Wipe buffer immediately on 4th digit before comparison/logging.
           pinBuffers.delete(key);
-          const matched = constantTimePinMatch(currentBuf, row.verification_pin);
+          const candidateMac = computePinMac(requireHmacKey(), caseId, currentBuf);
+          const matched = constantTimeHexMatch(candidateMac, row.verification_pin_mac);
 
           insertReceipt({
             caseId,
@@ -983,30 +1163,39 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           };
         }
 
+        freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", "dtmf:corrupted_state", "corrupted_state");
         return {
-          applied: false,
-          ignoredReason: "STALE_EVENT_IGNORED",
-          caseState: row.state,
-          attemptPhase: row.active_phase,
-          promptAction: "NONE",
+          applied: true,
+          caseState: "FROZEN",
+          attemptPhase: "INTERRUPTED",
+          initiatorNotice: INITIATOR_FROZEN_NOTICE,
+          promptAction: "FROZEN_NOTICE",
         };
       });
     },
 
-    handleSpeechPrompt(caseId: string, attemptVersion: number, _text: string): SpeechPromptResult {
+    handleSpeechPrompt(
+      caseId: string,
+      attemptVersion: number,
+      _text: string,
+      callSid?: string,
+    ): SpeechPromptResult {
       return runInTransaction(() => {
-        const row = getCaseRow(caseId);
-        const rejected = rejectStaleOrTerminal(row, caseId, attemptVersion, "speech_prompt");
-        if (rejected) {
+        const gate = validateLiveCallGate(getCaseRow(caseId), caseId, attemptVersion, "speech_prompt", {
+          requireDialing: true,
+          callSid,
+        });
+        if (gate.status === "FROZEN_CORRUPTED") {
+          return { allowedForLlm: false, ignoredReason: "CORRUPTED_STATE_FROZEN" };
+        }
+        if (gate.status === "IGNORED") {
           return {
             allowedForLlm: false,
-            ignoredReason: rejected.ignoredReason === "NOT_FOUND" ? "NOT_IN_PROGRESS" : rejected.ignoredReason,
+            ignoredReason: gate.ignoredReason === "NOT_FOUND" ? "NOT_IN_PROGRESS" : gate.ignoredReason,
           };
         }
-        if (!row) {
-          return { allowedForLlm: false, ignoredReason: "NOT_IN_PROGRESS" };
-        }
 
+        const row = gate.row;
         if (row.active_phase === "GREETING_CONSENT") {
           insertReceipt({
             caseId,
@@ -1033,6 +1222,11 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           return { allowedForLlm: false, ignoredReason: "PIN_ENTRY_ISOLATED" };
         }
 
+        if (row.active_phase !== "ACTIVE_QA_AND_VERIFY") {
+          freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", "speech_prompt:corrupted_state", "corrupted_state");
+          return { allowedForLlm: false, ignoredReason: "CORRUPTED_STATE_FROZEN" };
+        }
+
         return {
           allowedForLlm: true,
           caseFacts: toPublicFacts(row),
@@ -1044,20 +1238,24 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       caseId: string,
       attemptVersion: number,
       resolvedChunkId: number | null,
+      callSid?: string,
     ): InterruptResult {
       return runInTransaction(() => {
-        const row = getCaseRow(caseId);
-        const rejected = rejectStaleOrTerminal(row, caseId, attemptVersion, "interrupt");
-        if (rejected) {
+        const gate = validateLiveCallGate(getCaseRow(caseId), caseId, attemptVersion, "interrupt", {
+          requireDialing: true,
+          callSid,
+        });
+        if (gate.status === "FROZEN_CORRUPTED") {
+          return { applied: false, ignoredReason: "TERMINAL_STATE" };
+        }
+        if (gate.status === "IGNORED") {
           return {
             applied: false,
-            ignoredReason: rejected.ignoredReason === "NOT_FOUND" ? "NOT_IN_PROGRESS" : rejected.ignoredReason,
+            ignoredReason: gate.ignoredReason === "NOT_FOUND" ? "NOT_IN_PROGRESS" : gate.ignoredReason,
           };
         }
-        if (!row) {
-          return { applied: false, ignoredReason: "NOT_IN_PROGRESS" };
-        }
 
+        const row = gate.row;
         const isValidChunk =
           resolvedChunkId !== null &&
           Number.isInteger(resolvedChunkId) &&
@@ -1100,18 +1298,38 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       caseId: string,
       attemptVersion: number,
       reason: ActiveFailureReason,
+      callSid?: string,
     ): TransitionResult {
       return runInTransaction(() => {
-        const row = getCaseRow(caseId);
-        const rejected = rejectStaleOrTerminal(row, caseId, attemptVersion, `active_failure:${reason}`);
-        if (rejected) {
-          return { applied: false, ...rejected };
+        const gate = validateLiveCallGate(
+          getCaseRow(caseId),
+          caseId,
+          attemptVersion,
+          `active_failure:${reason}`,
+          {
+            requireDialing: false,
+            callSid,
+            requireCallSidMatch: TWILIO_WEBHOOK_FAILURE_REASONS.has(reason),
+          },
+        );
+        if (gate.status === "FROZEN_CORRUPTED") {
+          return {
+            applied: true,
+            caseState: "FROZEN",
+            attemptPhase: "INTERRUPTED",
+            initiatorNotice: INITIATOR_FROZEN_NOTICE,
+          };
         }
-        if (!row) {
-          return { applied: false, ignoredReason: "NOT_FOUND", caseState: null, attemptPhase: null };
+        if (gate.status === "IGNORED") {
+          return {
+            applied: false,
+            ignoredReason: gate.ignoredReason,
+            caseState: gate.caseState,
+            attemptPhase: gate.attemptPhase,
+          };
         }
 
-        freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", `active_failure:${reason}`, reason);
+        freezeActiveAttempt(gate.row, attemptVersion, "INTERRUPTED", `active_failure:${reason}`, reason);
         return {
           applied: true,
           caseState: "FROZEN",
@@ -1119,6 +1337,34 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           initiatorNotice: INITIATOR_FROZEN_NOTICE,
         };
       });
+    },
+
+    async runWithOutboundDispatchGate<T>(fn: () => Promise<T>): Promise<T> {
+      if (isKillSwitchActiveInternal()) {
+        throw new Error("KILL_SWITCH_ACTIVE");
+      }
+      const task = Promise.resolve().then(fn);
+      inFlightDispatches.add(task);
+      try {
+        return await task;
+      } finally {
+        inFlightDispatches.delete(task);
+      }
+    },
+
+    async waitForInFlightDispatches(): Promise<void> {
+      while (inFlightDispatches.size > 0) {
+        await Promise.allSettled([...inFlightDispatches]);
+      }
+    },
+
+    listUnconfirmedIntents(): Array<{ caseId: string; attemptVersion: number }> {
+      const rows = db
+        .prepare(
+          "SELECT id, current_attempt_version FROM cases WHERE state = 'CALLBACK_IN_PROGRESS' AND outbound_status = 'INTENT_RECORDED' ORDER BY updated_at ASC",
+        )
+        .all() as unknown as Array<{ id: string; current_attempt_version: number }>;
+      return rows.map((r) => ({ caseId: r.id, attemptVersion: r.current_attempt_version }));
     },
 
     setKillSwitch(active: boolean, reason = "operator_toggle"): void {

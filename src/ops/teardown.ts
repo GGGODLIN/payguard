@@ -12,11 +12,15 @@ export interface TeardownOptions {
   releaseNumber?: boolean;
   dryRun?: boolean;
   secretsToRedact?: string[];
+  /** Cross-process drain window (ms) waiting for SQLite INTENT_RECORDED rows to resolve before freezing. */
+  unconfirmedDrainMs?: number;
 }
 
 export interface TeardownReport {
   dryRun: boolean;
   killSwitchActive: boolean;
+  remoteCleanupSkipped: boolean;
+  unconfirmedIntentsFrozen: string[];
   activeCallsFound: number;
   callsHungUp: string[];
   hangupErrors: Array<{ callSid: string; error: string }>;
@@ -34,18 +38,35 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
     releaseNumber = false,
     dryRun = false,
     secretsToRedact = [],
+    unconfirmedDrainMs = 2000,
   } = options;
 
   const errors: string[] = [];
   const callsHungUp: string[] = [];
   const hangupErrors: Array<{ callSid: string; error: string }> = [];
+  const unconfirmedIntentsFrozen: string[] = [];
   let activeCallsFound = 0;
   let webhooksUnbound = false;
   let numberReleased = false;
   let usage: TwilioUsageSummary | "UNKNOWN" = "UNKNOWN";
+  const remoteCleanupSkipped = !twilioAdmin;
 
   if (!dryRun) {
     engine.setKillSwitch(true, "teardown");
+    // Drain same-process in-flight dispatches first.
+    await engine.waitForInFlightDispatches();
+    // Cross-process SQLite coordination: wait briefly for any external process's INTENT_RECORDED
+    // rows to either bind a Twilio CallSid or settle, then freeze remaining unconfirmed intents.
+    const deadline = Date.now() + Math.max(0, unconfirmedDrainMs);
+    while (engine.listUnconfirmedIntents().length > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    for (const intent of engine.listUnconfirmedIntents()) {
+      const recon = engine.reconcileAfterRestart(intent.caseId, () => null);
+      if (recon.applied && recon.caseState === "FROZEN") {
+        unconfirmedIntentsFrozen.push(intent.caseId);
+      }
+    }
   }
 
   if (twilioAdmin) {
@@ -55,7 +76,7 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
       if (!dryRun) {
         for (const call of activeCalls) {
           try {
-            await twilioAdmin.hangupCall(call.callSid);
+            await twilioAdmin.hangupCall(call.callSid, call.status);
             callsHungUp.push(call.callSid);
           } catch (err) {
             hangupErrors.push({
@@ -93,11 +114,15 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
       usage = "UNKNOWN";
       errors.push(`fetchUsageSummary: ${redactErrorMessage(err, secretsToRedact)}`);
     }
+  } else {
+    errors.push("Twilio admin credentials not configured; remote cleanup skipped");
   }
 
   return {
     dryRun,
     killSwitchActive: engine.isKillSwitchActive(),
+    remoteCleanupSkipped,
+    unconfirmedIntentsFrozen,
     activeCallsFound,
     callsHungUp,
     hangupErrors,

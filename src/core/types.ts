@@ -138,7 +138,13 @@ export interface DtmfActionResult extends TransitionResult {
 
 export interface SpeechPromptResult {
   allowedForLlm: boolean;
-  ignoredReason?: "STALE_EVENT_IGNORED" | "TERMINAL_STATE" | "CONSENT_REQUIRED" | "PIN_ENTRY_ISOLATED" | "NOT_IN_PROGRESS";
+  ignoredReason?:
+    | "STALE_EVENT_IGNORED"
+    | "TERMINAL_STATE"
+    | "CONSENT_REQUIRED"
+    | "PIN_ENTRY_ISOLATED"
+    | "NOT_IN_PROGRESS"
+    | "CORRUPTED_STATE_FROZEN";
   caseFacts?: CasePublicFacts;
 }
 
@@ -153,6 +159,7 @@ export interface PayGuardEngineOptions {
   dbPath: string;
   now?: () => string;
   totalChunks?: number;
+  pinHmacKey?: string | Buffer;
 }
 
 export interface PayGuardEngine {
@@ -172,18 +179,33 @@ export interface PayGuardEngine {
     caseId: string,
     lookupCallSid: (caseId: string, attemptVersion: number) => string | null,
   ): TransitionResult;
-  handleDtmf(caseId: string, attemptVersion: number, digit: string): DtmfActionResult;
-  handleSpeechPrompt(caseId: string, attemptVersion: number, text: string): SpeechPromptResult;
+  handleDtmf(
+    caseId: string,
+    attemptVersion: number,
+    digit: string,
+    callSid?: string,
+  ): DtmfActionResult;
+  handleSpeechPrompt(
+    caseId: string,
+    attemptVersion: number,
+    text: string,
+    callSid?: string,
+  ): SpeechPromptResult;
   handleInterrupt(
     caseId: string,
     attemptVersion: number,
     resolvedChunkId: number | null,
+    callSid?: string,
   ): InterruptResult;
   handleActiveFailure(
     caseId: string,
     attemptVersion: number,
     reason: ActiveFailureReason,
+    callSid?: string,
   ): TransitionResult;
+  runWithOutboundDispatchGate<T>(fn: () => Promise<T>): Promise<T>;
+  waitForInFlightDispatches(): Promise<void>;
+  listUnconfirmedIntents(): Array<{ caseId: string; attemptVersion: number }>;
   setKillSwitch(active: boolean, reason?: string): void;
   isKillSwitchActive(): boolean;
   recordDiagnosticReceipt(

@@ -1,18 +1,17 @@
-import { createPayGuardEngine } from "../core/engine.js";
+import { createPayGuardEngine, normalizeUtcTimestamp } from "../core/engine.js";
 import { runDiag } from "../ops/diag.js";
 import { createTwilioRestAdminAdapter } from "../ops/twilio-admin-adapter.js";
-
-function parseFlag(argv: string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx === -1) return undefined;
-  return argv[idx + 1];
-}
+import { parseStrictArgs } from "./parse-args.js";
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const sid = parseFlag(argv, "--sid");
-  const since = parseFlag(argv, "--since");
-  const dbPath = parseFlag(argv, "--db") ?? process.env.PAYGUARD_DB_PATH ?? "payguard.sqlite";
+  const parsed = parseStrictArgs(process.argv.slice(2), {
+    booleanFlags: [],
+    valueFlags: ["--sid", "--since", "--db"],
+  });
+
+  const sid = parsed.values["--sid"];
+  const since = parsed.values["--since"] ? normalizeUtcTimestamp(parsed.values["--since"]) : undefined;
+  const dbPath = parsed.values["--db"] ?? process.env.PAYGUARD_DB_PATH ?? "payguard.sqlite";
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
 

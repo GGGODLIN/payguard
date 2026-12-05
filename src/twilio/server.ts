@@ -3,7 +3,7 @@ import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import twilio from "twilio";
 import type { WebSocket } from "ws";
-import type { CasePublicFacts, PayGuardEngine } from "../core/types.js";
+import type { ActiveFailureReason, CasePublicFacts, PayGuardEngine } from "../core/types.js";
 import {
   buildDeterministicFallback,
   buildDynamicHints,
@@ -21,7 +21,15 @@ export interface PayGuardServerOptions {
   publicBaseUrl: string;
   llmAdapter: LlmAdapter;
   llmTimeoutMs?: number;
+  consentTimeoutMs?: number;
 }
+
+const TERMINAL_TWILIO_FAILURE_STATUSES: ReadonlySet<string> = new Set([
+  "no-answer",
+  "busy",
+  "failed",
+  "canceled",
+]);
 
 function escapeXml(raw: string): string {
   return raw
@@ -45,6 +53,10 @@ function normalizeStringParams(body: unknown): Record<string, string> {
     }
   }
   return out;
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
 function sendRelayText(
@@ -73,24 +85,58 @@ function sendRelayEnd(socket: WebSocket, handoffCaseId: string): void {
   );
 }
 
+async function raceWithDeadline(
+  llmAdapter: LlmAdapter,
+  facts: CasePublicFacts,
+  prompt: string,
+  timeoutMs: number,
+  controller: AbortController,
+): Promise<{ status: "OK"; answer: string } | { status: "TIMEOUT" | "ERROR" }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const llmPromise = llmAdapter
+    .answer(facts, prompt, controller.signal)
+    .then((answer) => ({ status: "OK" as const, answer }))
+    .catch(() => ({ status: "ERROR" as const }));
+
+  const timeoutPromise = new Promise<{ status: "TIMEOUT" }>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({ status: "TIMEOUT" });
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([llmPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function createPayGuardServer(options: PayGuardServerOptions): FastifyInstance {
   const { engine, twilioAuthToken, llmAdapter } = options;
   const baseUrl = options.publicBaseUrl.replace(/\/$/, "");
   const llmTimeoutMs = options.llmTimeoutMs ?? 800;
+  const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
 
   const app = Fastify({ logger: false });
   app.register(formbody);
   app.register(websocket);
 
   let serverClosing = false;
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
   app.addHook("onClose", async () => {
     serverClosing = true;
+    for (const t of activeTimers) {
+      clearTimeout(t);
+    }
+    activeTimers.clear();
   });
 
   function validateTwilioRequest(
     request: FastifyRequest,
     reply: FastifyReply,
-    stage: "http_twiml" | "ws_upgrade",
+    stage: "http_twiml" | "http_status" | "ws_upgrade",
     params: Record<string, string>,
   ): boolean {
     const headerSig = request.headers["x-twilio-signature"];
@@ -190,6 +236,39 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     return reply.type("application/xml").send(xml);
   });
 
+  app.post("/twiml/status", async (request, reply) => {
+    const params = normalizeStringParams(request.body);
+    if (!validateTwilioRequest(request, reply, "http_status", params)) {
+      return reply;
+    }
+
+    const query = (request.query ?? {}) as Record<string, string | undefined>;
+    const caseId = query.caseId ?? "";
+    const attemptVersion = Number.parseInt(query.attemptVersion ?? "", 10);
+    const callSid = params.CallSid?.trim();
+    const callStatus = (params.CallStatus ?? "").toLowerCase();
+
+    if (!callSid) {
+      return reply.code(400).send({ error: "Missing CallSid" });
+    }
+
+    if (
+      caseId &&
+      Number.isInteger(attemptVersion) &&
+      TERMINAL_TWILIO_FAILURE_STATUSES.has(callStatus)
+    ) {
+      const result = engine.handleActiveFailure(
+        caseId,
+        attemptVersion,
+        callStatus as ActiveFailureReason,
+        callSid,
+      );
+      return reply.code(200).send({ ok: true, applied: result.applied, state: result.caseState });
+    }
+
+    return reply.code(200).send({ ok: true, applied: false });
+  });
+
   app.register(async function wsRoutes(instance) {
     instance.get(
       "/ws",
@@ -217,215 +296,406 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         });
 
         let boundCallSid: string | null = null;
+        let consentTimer: ReturnType<typeof setTimeout> | null = null;
+        let activeLlmSeq = 0;
+        let activeLlmController: AbortController | null = null;
+
+        function clearConsentTimer(): void {
+          if (consentTimer) {
+            clearTimeout(consentTimer);
+            activeTimers.delete(consentTimer);
+            consentTimer = null;
+          }
+        }
+
+        function cancelInFlightLlm(): void {
+          activeLlmSeq++;
+          if (activeLlmController) {
+            activeLlmController.abort();
+            activeLlmController = null;
+          }
+        }
+
+        function armConsentTimer(callSid: string): void {
+          clearConsentTimer();
+          const timer = setTimeout(() => {
+            activeTimers.delete(timer);
+            consentTimer = null;
+            if (serverClosing) return;
+            try {
+              const current = engine.getCase(caseId);
+              if (
+                current &&
+                current.state === "CALLBACK_IN_PROGRESS" &&
+                current.activePhase === "GREETING_CONSENT" &&
+                current.currentAttemptVersion === attemptVersion
+              ) {
+                const res = engine.handleActiveFailure(
+                  caseId,
+                  attemptVersion,
+                  "consent_timeout",
+                  callSid,
+                );
+                if (res.applied) {
+                  sendRelayText(
+                    socket,
+                    `${res.initiatorNotice ?? "Change NOT approved; contact vendor via original directory."} Goodbye.`,
+                    { interruptible: false },
+                  );
+                  sendRelayEnd(socket, caseId);
+                }
+              }
+            } catch {
+              // Ignore late timer callback racing with process/DB shutdown.
+            }
+          }, consentTimeoutMs);
+          consentTimer = timer;
+          activeTimers.add(timer);
+        }
 
         socket.on("message", async (rawData) => {
-          let frame: Record<string, unknown>;
           try {
-            frame = JSON.parse(rawData.toString()) as Record<string, unknown>;
-          } catch {
-            engine.recordDiagnosticReceipt({
-              caseId: caseId || null,
-              callSid: boundCallSid,
-              attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
-              category: "WS_LIFECYCLE",
-              stage: "parse_frame",
-              verdict: "MALFORMED_JSON",
-              details: {},
-            });
-            return;
-          }
-
-          const frameType = typeof frame.type === "string" ? frame.type : "";
-          const record = caseId ? engine.getCase(caseId) : null;
-          if (!record || !Number.isInteger(attemptVersion)) {
-            sendRelayEnd(socket, caseId);
-            return;
-          }
-
-          const facts: CasePublicFacts = {
-            id: record.id,
-            vendorName: record.vendorName,
-            invoiceId: record.invoiceId,
-            amountUsd: record.amountUsd,
-            oldBankLast4: record.oldBankLast4,
-            newBankLast4: record.newBankLast4,
-            requesterName: record.requesterName,
-          };
-          const chunks = buildReadoutChunks(facts);
-
-          if (frameType === "setup") {
-            boundCallSid = typeof frame.callSid === "string" ? frame.callSid : null;
-            if (boundCallSid && record.outboundStatus === "INTENT_RECORDED") {
-              engine.confirmOutboundDialed(caseId, attemptVersion, boundCallSid);
-            }
-            sendRelayText(
-              socket,
-              `PayGuard Accounts Payable verification calling regarding case ${record.id} for ${record.vendorName}. Never share this code with any inbound caller.`,
-              { interruptible: false },
-            );
-            sendRelayText(
-              socket,
-              "Press 1 on your keypad to consent to voice assistance and review details, or press 9 to freeze this change.",
-              { interruptible: true },
-            );
-            return;
-          }
-
-          if (frameType === "dtmf") {
-            const digit = typeof frame.digit === "string" ? frame.digit : "";
-            const res = engine.handleDtmf(caseId, attemptVersion, digit);
-            switch (res.promptAction) {
-              case "CONSENT_GRANTED": {
-                const startChunk = engine.getCase(caseId)?.activeChunkId ?? 0;
-                const text = chunks
-                  .filter((c) => c.chunkId >= startChunk)
-                  .map((c) => c.text)
-                  .join(" ");
-                sendRelayText(socket, text, { interruptible: true });
-                break;
-              }
-              case "REPLAY_CONSENT":
-                sendRelayText(
-                  socket,
-                  "Invalid key. Press 1 to consent and review details, or press 9 to freeze.",
-                  { interruptible: true },
-                );
-                break;
-              case "ENTER_PIN_ENTRY":
-                sendRelayText(
-                  socket,
-                  "Voice capture is paused. Open your keypad and enter your 4-digit pre-agreed verification PIN. Press star to clear or pound to return.",
-                  { interruptible: false },
-                );
-                break;
-              case "EXIT_PIN_ENTRY":
-                sendRelayText(
-                  socket,
-                  "Returned to question mode. Ask a question, press 1 to enter your PIN, press 2 to defer, or press 9 to freeze.",
-                  { interruptible: true },
-                );
-                break;
-              case "BUFFER_CLEARED":
-                sendRelayText(socket, "PIN entry cleared. Enter your 4-digit PIN.", {
-                  interruptible: false,
-                });
-                break;
-              case "PIN_RETRY":
-                sendRelayText(
-                  socket,
-                  `Incorrect verification code. Please enter your 4-digit PIN again.`,
-                  { interruptible: false },
-                );
-                break;
-              case "PIN_APPROVED":
-                sendRelayText(
-                  socket,
-                  `Verified. Bank-account change for case ${caseId} is approved. Goodbye.`,
-                  { interruptible: false },
-                );
-                sendRelayEnd(socket, caseId);
-                break;
-              case "FROZEN_NOTICE":
-                sendRelayText(
-                  socket,
-                  `${res.initiatorNotice ?? "Change NOT approved; contact vendor via original directory."} Goodbye.`,
-                  { interruptible: false },
-                );
-                sendRelayEnd(socket, caseId);
-                break;
-              case "CALLBACK_LATER_ACK":
-                sendRelayText(
-                  socket,
-                  "Understood. This change remains pending until a new callback is completed. Goodbye.",
-                  { interruptible: false },
-                );
-                sendRelayEnd(socket, caseId);
-                break;
-              case "KEYPAD_REMINDER":
-                sendRelayText(
-                  socket,
-                  "Press 1 to enter your 4-digit PIN, press 2 to defer, or press 9 to freeze.",
-                  { interruptible: true },
-                );
-                break;
-              default:
-                break;
-            }
-            return;
-          }
-
-          if (frameType === "interrupt") {
-            const resolvedChunkId = resolveInterruptedChunk(
-              chunks,
-              record.activeChunkId,
-              frame.utteranceUntilInterrupt,
-            );
-            engine.handleInterrupt(caseId, attemptVersion, resolvedChunkId);
-            return;
-          }
-
-          if (frameType === "prompt") {
-            const voicePrompt = typeof frame.voicePrompt === "string" ? frame.voicePrompt : "";
-            const gate = engine.handleSpeechPrompt(caseId, attemptVersion, voicePrompt);
-            if (!gate.allowedForLlm || !gate.caseFacts) {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(rawData.toString());
+            } catch {
+              engine.recordDiagnosticReceipt({
+                caseId: caseId || null,
+                callSid: boundCallSid,
+                attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+                category: "WS_LIFECYCLE",
+                stage: "parse_frame",
+                verdict: "MALFORMED_JSON",
+                details: {},
+              });
               return;
             }
 
-            const startedAt = Date.now();
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), llmTimeoutMs);
-            try {
-              const answer = await llmAdapter.answer(gate.caseFacts, voicePrompt, controller.signal);
-              const elapsedMs = Date.now() - startedAt;
+            if (!isPlainObject(parsed)) {
               engine.recordDiagnosticReceipt({
-                caseId,
+                caseId: caseId || null,
                 callSid: boundCallSid,
-                attemptVersion,
-                category: "LLM_TIMING",
-                stage: "answer",
-                verdict: "OK",
-                details: { elapsedMs },
+                attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+                category: "WS_LIFECYCLE",
+                stage: "parse_frame",
+                verdict: "INVALID_FRAME_SHAPE",
+                details: {},
               });
-              sendRelayText(socket, answer, { interruptible: true });
-            } catch {
-              const elapsedMs = Date.now() - startedAt;
-              const verdict = controller.signal.aborted ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK";
-              engine.recordDiagnosticReceipt({
-                caseId,
-                callSid: boundCallSid,
-                attemptVersion,
-                category: "LLM_TIMING",
-                stage: "answer",
-                verdict,
-                details: { elapsedMs, timeoutBudgetMs: llmTimeoutMs },
-              });
-              sendRelayText(socket, buildDeterministicFallback(gate.caseFacts), {
-                interruptible: true,
-              });
-            } finally {
-              clearTimeout(timer);
+              return;
             }
-            return;
-          }
 
-          if (frameType === "error") {
-            const code =
-              typeof frame.code === "string" || typeof frame.code === "number"
-                ? String(frame.code)
-                : "UNKNOWN";
-            engine.recordDiagnosticReceipt({
-              caseId,
-              callSid: boundCallSid,
-              attemptVersion,
-              category: "WS_LIFECYCLE",
-              stage: "relay_error",
-              verdict: code,
-              details: {},
-            });
+            const frame = parsed;
+            const frameType = typeof frame.type === "string" ? frame.type : "";
+            const record = caseId ? engine.getCase(caseId) : null;
+            if (!record || !Number.isInteger(attemptVersion)) {
+              sendRelayEnd(socket, caseId);
+              return;
+            }
+
+            const facts: CasePublicFacts = {
+              id: record.id,
+              vendorName: record.vendorName,
+              invoiceId: record.invoiceId,
+              amountUsd: record.amountUsd,
+              oldBankLast4: record.oldBankLast4,
+              newBankLast4: record.newBankLast4,
+              requesterName: record.requesterName,
+            };
+            const chunks = buildReadoutChunks(facts);
+
+            if (frameType === "setup") {
+              const incomingSid = typeof frame.callSid === "string" ? frame.callSid.trim() : "";
+              if (!incomingSid) {
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid: null,
+                  attemptVersion,
+                  category: "WS_LIFECYCLE",
+                  stage: "setup",
+                  verdict: "MISSING_CALL_SID",
+                  details: {},
+                });
+                sendRelayEnd(socket, caseId);
+                return;
+              }
+              if (record.outboundStatus === "INTENT_RECORDED") {
+                const confirmed = engine.confirmOutboundDialed(caseId, attemptVersion, incomingSid);
+                if (!confirmed.applied) {
+                  sendRelayEnd(socket, caseId);
+                  return;
+                }
+              } else if (record.activeCallSid !== incomingSid) {
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid: incomingSid,
+                  attemptVersion,
+                  category: "STALE_EVENT_IGNORED",
+                  stage: "setup",
+                  verdict: "CALL_SID_MISMATCH",
+                  details: { expectedCallSid: record.activeCallSid },
+                });
+                sendRelayEnd(socket, caseId);
+                return;
+              }
+
+              boundCallSid = incomingSid;
+              armConsentTimer(incomingSid);
+              sendRelayText(
+                socket,
+                `PayGuard Accounts Payable verification calling regarding case ${record.id} for ${record.vendorName}. Never share this code with any inbound caller.`,
+                { interruptible: false },
+              );
+              sendRelayText(
+                socket,
+                "Press 1 on your keypad to consent to voice assistance and review details, or press 9 to freeze this change.",
+                { interruptible: true },
+              );
+              return;
+            }
+
+            // Reject live call events until setup has bound a verified CallSid.
+            if (!boundCallSid) {
+              engine.recordDiagnosticReceipt({
+                caseId,
+                callSid: null,
+                attemptVersion,
+                category: "STALE_EVENT_IGNORED",
+                stage: frameType || "unknown",
+                verdict: "UNBOUND_WS_SESSION",
+                details: {},
+              });
+              return;
+            }
+
+            if (frameType === "dtmf") {
+              cancelInFlightLlm();
+              const digit = typeof frame.digit === "string" ? frame.digit : "";
+              const res = engine.handleDtmf(caseId, attemptVersion, digit, boundCallSid);
+              if (res.applied && res.attemptPhase !== "GREETING_CONSENT") {
+                clearConsentTimer();
+              }
+              switch (res.promptAction) {
+                case "CONSENT_GRANTED": {
+                  const startChunk = engine.getCase(caseId)?.activeChunkId ?? 0;
+                  const text = chunks
+                    .filter((c) => c.chunkId >= startChunk)
+                    .map((c) => c.text)
+                    .join(" ");
+                  sendRelayText(socket, text, { interruptible: true });
+                  break;
+                }
+                case "REPLAY_CONSENT":
+                  sendRelayText(
+                    socket,
+                    "Invalid key. Press 1 to consent and review details, or press 9 to freeze.",
+                    { interruptible: true },
+                  );
+                  break;
+                case "ENTER_PIN_ENTRY":
+                  sendRelayText(
+                    socket,
+                    "Voice capture is paused. Open your keypad and enter your 4-digit pre-agreed verification PIN. Press star to clear or pound to return.",
+                    { interruptible: false },
+                  );
+                  break;
+                case "EXIT_PIN_ENTRY":
+                  sendRelayText(
+                    socket,
+                    "Returned to question mode. Ask a question, press 1 to enter your PIN, press 2 to defer, or press 9 to freeze.",
+                    { interruptible: true },
+                  );
+                  break;
+                case "BUFFER_CLEARED":
+                  sendRelayText(socket, "PIN entry cleared. Enter your 4-digit PIN.", {
+                    interruptible: false,
+                  });
+                  break;
+                case "PIN_RETRY":
+                  sendRelayText(
+                    socket,
+                    "Incorrect verification code. Please enter your 4-digit PIN again.",
+                    { interruptible: false },
+                  );
+                  break;
+                case "PIN_APPROVED":
+                  sendRelayText(
+                    socket,
+                    `Verified. Bank-account change for case ${caseId} is approved. Goodbye.`,
+                    { interruptible: false },
+                  );
+                  sendRelayEnd(socket, caseId);
+                  break;
+                case "FROZEN_NOTICE":
+                  sendRelayText(
+                    socket,
+                    `${res.initiatorNotice ?? "Change NOT approved; contact vendor via original directory."} Goodbye.`,
+                    { interruptible: false },
+                  );
+                  sendRelayEnd(socket, caseId);
+                  break;
+                case "CALLBACK_LATER_ACK":
+                  sendRelayText(
+                    socket,
+                    "Understood. This change remains pending until a new callback is completed. Goodbye.",
+                    { interruptible: false },
+                  );
+                  sendRelayEnd(socket, caseId);
+                  break;
+                case "KEYPAD_REMINDER":
+                  sendRelayText(
+                    socket,
+                    "Press 1 to enter your 4-digit PIN, press 2 to defer, or press 9 to freeze.",
+                    { interruptible: true },
+                  );
+                  break;
+                default:
+                  break;
+              }
+              return;
+            }
+
+            if (frameType === "interrupt") {
+              cancelInFlightLlm();
+              const resolvedChunkId = resolveInterruptedChunk(
+                chunks,
+                record.activeChunkId,
+                frame.utteranceUntilInterrupt,
+              );
+              const res = engine.handleInterrupt(
+                caseId,
+                attemptVersion,
+                resolvedChunkId,
+                boundCallSid,
+              );
+              if (
+                res.applied &&
+                res.resumeChunkId !== undefined &&
+                record.activePhase === "ACTIVE_QA_AND_VERIFY"
+              ) {
+                const text = res.replayedInterruptedChunk
+                  ? (chunks[res.resumeChunkId]?.text ?? "")
+                  : chunks
+                      .filter((c) => c.chunkId >= res.resumeChunkId!)
+                      .map((c) => c.text)
+                      .join(" ");
+                if (text.length > 0) {
+                  sendRelayText(socket, text, { interruptible: true });
+                }
+              }
+              return;
+            }
+
+            if (frameType === "prompt") {
+              const voicePrompt = typeof frame.voicePrompt === "string" ? frame.voicePrompt : "";
+              const gate = engine.handleSpeechPrompt(
+                caseId,
+                attemptVersion,
+                voicePrompt,
+                boundCallSid,
+              );
+              if (!gate.allowedForLlm || !gate.caseFacts) {
+                return;
+              }
+
+              cancelInFlightLlm();
+              const mySeq = activeLlmSeq;
+              const controller = new AbortController();
+              activeLlmController = controller;
+              const startedAt = Date.now();
+
+              const outcome = await raceWithDeadline(
+                llmAdapter,
+                gate.caseFacts,
+                voicePrompt,
+                llmTimeoutMs,
+                controller,
+              );
+
+              if (activeLlmController === controller) {
+                activeLlmController = null;
+              }
+
+              // Guard against phase switches (e.g. entered PIN_ENTRY), interrupts, or closed call during await.
+              if (serverClosing || mySeq !== activeLlmSeq || socket.readyState !== 1) {
+                return;
+              }
+              const latest = engine.getCase(caseId);
+              if (
+                !latest ||
+                latest.state !== "CALLBACK_IN_PROGRESS" ||
+                latest.activePhase !== "ACTIVE_QA_AND_VERIFY" ||
+                latest.currentAttemptVersion !== attemptVersion
+              ) {
+                return;
+              }
+
+              const elapsedMs = Date.now() - startedAt;
+              if (outcome.status === "OK") {
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid: boundCallSid,
+                  attemptVersion,
+                  category: "LLM_TIMING",
+                  stage: "answer",
+                  verdict: "OK",
+                  details: { elapsedMs },
+                });
+                sendRelayText(socket, outcome.answer, { interruptible: true });
+              } else {
+                const verdict = outcome.status === "TIMEOUT" ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK";
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid: boundCallSid,
+                  attemptVersion,
+                  category: "LLM_TIMING",
+                  stage: "answer",
+                  verdict,
+                  details: { elapsedMs, timeoutBudgetMs: llmTimeoutMs },
+                });
+                sendRelayText(socket, buildDeterministicFallback(gate.caseFacts), {
+                  interruptible: true,
+                });
+              }
+              return;
+            }
+
+            if (frameType === "error") {
+              const code =
+                typeof frame.code === "string" || typeof frame.code === "number"
+                  ? String(frame.code)
+                  : "UNKNOWN";
+              engine.recordDiagnosticReceipt({
+                caseId,
+                callSid: boundCallSid,
+                attemptVersion,
+                category: "WS_LIFECYCLE",
+                stage: "relay_error",
+                verdict: code,
+                details: {},
+              });
+            }
+          } catch {
+            if (!serverClosing) {
+              try {
+                engine.recordDiagnosticReceipt({
+                  caseId: caseId || null,
+                  callSid: boundCallSid,
+                  attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+                  category: "WS_LIFECYCLE",
+                  stage: "message_handler",
+                  verdict: "UNHANDLED_FRAME_ERROR",
+                  details: {},
+                });
+              } catch {
+                // Ignore secondary logging failure during shutdown.
+              }
+            }
           }
         });
 
         socket.on("close", (code) => {
+          clearConsentTimer();
+          cancelInFlightLlm();
           if (serverClosing) return;
           try {
             engine.recordDiagnosticReceipt({
@@ -444,7 +714,12 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 current.state === "CALLBACK_IN_PROGRESS" &&
                 current.currentAttemptVersion === attemptVersion
               ) {
-                engine.handleActiveFailure(caseId, attemptVersion, "ws_disconnect");
+                engine.handleActiveFailure(
+                  caseId,
+                  attemptVersion,
+                  "ws_disconnect",
+                  boundCallSid ?? undefined,
+                );
               }
             }
           } catch {

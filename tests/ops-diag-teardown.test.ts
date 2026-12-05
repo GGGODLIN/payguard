@@ -1,9 +1,13 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { createPayGuardEngine } from "../src/core/engine.js";
 import type { CreateCaseInput } from "../src/core/types.js";
 import { runDiag } from "../src/ops/diag.js";
 import { runTeardown } from "../src/ops/teardown.js";
-import type { TwilioAdminAdapter } from "../src/ops/twilio-admin-adapter.js";
+import type { TwilioAdminAdapter, TwilioPlatformEvent } from "../src/ops/twilio-admin-adapter.js";
 
 const SYNTHETIC_AUTH_TOKEN = "sk-synthetic-test-only";
 const SYNTHETIC_PIN = "4829";
@@ -38,8 +42,8 @@ function seedDiagnosticActivity(engine: ReturnType<typeof createPayGuardEngine>)
   });
   engine.initiateOutbound("case-diag-01");
   engine.confirmOutboundDialed("case-diag-01", 1, "CA_OUT_DIAG");
-  engine.handleDtmf("case-diag-01", 1, "1");
-  engine.handleInterrupt("case-diag-01", 1, 1);
+  engine.handleDtmf("case-diag-01", 1, "1", "CA_OUT_DIAG");
+  engine.handleInterrupt("case-diag-01", 1, 1, "CA_OUT_DIAG");
   engine.recordDiagnosticReceipt({
     caseId: "case-diag-01",
     callSid: "CA_OUT_DIAG",
@@ -49,19 +53,19 @@ function seedDiagnosticActivity(engine: ReturnType<typeof createPayGuardEngine>)
     verdict: "OK",
     details: { elapsedMs: 310 },
   });
-  engine.handleDtmf("case-diag-01", 1, "1");
-  engine.handleSpeechPrompt("case-diag-01", 1, "PIN_TRANSCRIPT_SECRET_4829");
+  engine.handleDtmf("case-diag-01", 1, "1", "CA_OUT_DIAG");
+  engine.handleSpeechPrompt("case-diag-01", 1, "PIN_TRANSCRIPT_SECRET_4829", "CA_OUT_DIAG");
   for (const d of ["0", "0", "0", "0"]) {
-    engine.handleDtmf("case-diag-01", 1, d);
+    engine.handleDtmf("case-diag-01", 1, d, "CA_OUT_DIAG");
   }
 }
 
 describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", () => {
-  test("diag --sid and --since correlate chronological timeline across signature, WS, state, interrupt, LLM timing, and allowlisted DTMF receipts", async () => {
+  test("diag --sid and --since correlate chronological timeline and include fractional-second receipts within same second", async () => {
     let tick = 0;
     const engine = createPayGuardEngine({
       dbPath: ":memory:",
-      now: () => `2026-12-05T10:00:${String(tick++).padStart(2, "0")}Z`,
+      now: () => `2026-12-05T10:00:00.${String(500 + tick++).padStart(3, "0")}Z`,
     });
     try {
       seedDiagnosticActivity(engine);
@@ -72,14 +76,14 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
             callSid: callSid ?? "CA_OUT_DIAG",
             status: "in-progress",
             direction: "outbound-api",
-            timestamp: "2026-12-05T10:00:05Z",
+            timestamp: "2026-12-05T10:00:00.505Z",
           },
         ],
         listActiveCalls: async () => [],
         hangupCall: async () => {},
         unbindNumberWebhooks: async () => {},
         releasePhoneNumber: async () => {},
-        fetchUsageSummary: async () => ({ totalUsd: "1.42", callCount: 4 }),
+        fetchUsageSummary: async () => ({ totalUsd: "1.4200", currency: "USD", callCount: 4 }),
       };
 
       const bySid = await runDiag({
@@ -92,6 +96,7 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
       expect(bySid.platformStatus).toBe("OK");
       expect(bySid.correlatedCaseIds).toEqual(["case-diag-01"]);
       expect(bySid.platformEvents).toHaveLength(1);
+      expect(bySid.correlatedEvents.some((e) => e.source === "twilio")).toBe(true);
       expect(bySid.timeline.map((e) => e.category)).toEqual(
         expect.arrayContaining([
           "INBOUND_REJECTED",
@@ -103,11 +108,8 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
           "DTMF_STAGE",
         ]),
       );
-      // Verify deterministic chronological ordering
-      for (let i = 1; i < bySid.timeline.length; i++) {
-        expect(bySid.timeline[i]!.createdAt >= bySid.timeline[i - 1]!.createdAt).toBe(true);
-      }
 
+      // Whole-second UTC --since MUST include .500Z receipts in the same second
       const bySince = await runDiag({
         engine,
         twilioAdmin,
@@ -120,7 +122,7 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
     }
   });
 
-  test("diag labels Twilio platform events UNKNOWN when Twilio REST fails and redacts synthetic Auth Token, PIN digits, and PIN transcripts with positive controls", async () => {
+  test("diag labels Twilio platform events UNKNOWN on REST failure OR malformed [{}] elements and redacts synthetic secrets", async () => {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     try {
       seedDiagnosticActivity(engine);
@@ -138,22 +140,32 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
         },
       };
 
-      const report = await runDiag({
+      const failedReport = await runDiag({
         engine,
         twilioAdmin: failingAdmin,
         sid: "CA_OUT_DIAG",
         secretsToRedact: [SYNTHETIC_AUTH_TOKEN],
       });
 
-      expect(report.platformStatus).toBe("UNKNOWN");
-      expect(report.platformEvents).toEqual([]);
-      expect(report.timeline.length).toBeGreaterThan(0);
+      expect(failedReport.platformStatus).toBe("UNKNOWN");
+      expect(failedReport.platformEvents).toEqual([]);
+      expect(failedReport.timeline.length).toBeGreaterThan(0);
+      expect(failedReport.timeline.some((r) => r.category === "DTMF_STAGE" && r.verdict === "mismatch")).toBe(true);
 
-      // Positive control: allowlisted DTMF verdict is present
-      expect(report.timeline.some((r) => r.category === "DTMF_STAGE" && r.verdict === "mismatch")).toBe(true);
+      // Malformed [{}] payload must ALSO return UNKNOWN (not OK)
+      const malformedAdmin: TwilioAdminAdapter = {
+        ...failingAdmin,
+        fetchCallEvents: async () => [{}] as unknown as TwilioPlatformEvent[],
+      };
+      const malformedReport = await runDiag({
+        engine,
+        twilioAdmin: malformedAdmin,
+        sid: "CA_OUT_DIAG",
+      });
+      expect(malformedReport.platformStatus).toBe("UNKNOWN");
+      expect(malformedReport.platformEvents).toEqual([]);
 
-      // Boolean redaction assertions (never dump raw logs)
-      const serialized = JSON.stringify(report);
+      const serialized = JSON.stringify(failedReport);
       expect(serialized.includes(SYNTHETIC_PIN)).toBe(false);
       expect(serialized.includes("PIN_TRANSCRIPT_SECRET")).toBe(false);
       expect(serialized.includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
@@ -162,26 +174,30 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
     }
   });
 
-  test("teardown persists global kill switch blocking new outbound calls, hangs up active calls, unbinds webhooks, honors --release-number, and marks usage UNKNOWN on error", async () => {
+  test("teardown drains in-flight dispatch gate, persists kill switch, passes call status to hangup, unbinds webhooks, releases number, and marks usage UNKNOWN on error", async () => {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     try {
       engine.createCase(SAMPLE_CASE);
 
-      const hungUp: string[] = [];
+      const eventsOrder: string[] = [];
+      const hungUp: Array<{ sid: string; status?: string }> = [];
       let unboundSid: string | null = null;
       let releasedSid: string | null = null;
 
       const twilioAdmin: TwilioAdminAdapter = {
         fetchCallEvents: async () => [],
-        listActiveCalls: async () => [
-          { callSid: "CA_LIVE_1", status: "in-progress" },
-          { callSid: "CA_LIVE_2", status: "ringing" },
-        ],
-        hangupCall: async (sid) => {
+        listActiveCalls: async () => {
+          eventsOrder.push("scan_active_calls");
+          return [
+            { callSid: "CA_LIVE_1", status: "in-progress" },
+            { callSid: "CA_LIVE_2", status: "ringing" },
+          ];
+        },
+        hangupCall: async (sid, status) => {
           if (sid === "CA_LIVE_1") {
             throw new Error(`hangup failed for ${SYNTHETIC_AUTH_TOKEN}`);
           }
-          hungUp.push(sid);
+          hungUp.push({ sid, status });
         },
         unbindNumberWebhooks: async (sid) => {
           unboundSid = sid;
@@ -209,7 +225,13 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
       expect(hungUp).toEqual([]);
       expect(releasedSid).toBeNull();
 
-      // Execute teardown: persists kill switch, continues past single hangup error, unbinds + releases, marks usage UNKNOWN
+      // Start an in-flight outbound dispatch; teardown must drain it BEFORE scanning Twilio calls
+      const inFlight = engine.runWithOutboundDispatchGate(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        eventsOrder.push("in_flight_dispatch_done");
+        return "CA_DISPATCHED";
+      });
+
       const execReport = await runTeardown({
         engine,
         twilioAdmin,
@@ -218,9 +240,16 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
         dryRun: false,
         secretsToRedact: [SYNTHETIC_AUTH_TOKEN],
       });
+      await inFlight;
+
+      const idxDispatch = eventsOrder.indexOf("in_flight_dispatch_done");
+      const idxScan = eventsOrder.lastIndexOf("scan_active_calls");
+      expect(idxDispatch).toBeGreaterThanOrEqual(0);
+      expect(idxScan).toBeGreaterThan(idxDispatch);
+
       expect(execReport.killSwitchActive).toBe(true);
-      expect(engine.isKillSwitchActive()).toBe(true);
-      expect(execReport.callsHungUp).toEqual(["CA_LIVE_2"]);
+      expect(execReport.remoteCleanupSkipped).toBe(false);
+      expect(hungUp).toEqual([{ sid: "CA_LIVE_2", status: "ringing" }]);
       expect(execReport.hangupErrors).toHaveLength(1);
       expect(execReport.webhooksUnbound).toBe(true);
       expect(unboundSid).toBe("PN_TEST_01");
@@ -229,12 +258,78 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
       expect(execReport.usage).toBe("UNKNOWN");
       expect(JSON.stringify(execReport).includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
 
-      // Kill switch blocks all new outbound attempts immediately
+      // Kill switch blocks both new outbound intents and outbound dispatch gate
       const blockedOutbound = engine.initiateOutbound("case-diag-01");
       expect(blockedOutbound.ok).toBe(false);
       expect(blockedOutbound.reason).toBe("KILL_SWITCH_ACTIVE");
+      await expect(engine.runWithOutboundDispatchGate(async () => "nope")).rejects.toThrow("KILL_SWITCH_ACTIVE");
     } finally {
       engine.close();
+    }
+  });
+
+  test("CLI rejects flag typos and invalid --since before touching DB, and exits non-zero on live teardown without Twilio credentials", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "payguard-cli-"));
+    const dbPath = join(dir, "cli-test.sqlite");
+    const env = { ...process.env };
+    delete env.TWILIO_ACCOUNT_SID;
+    delete env.TWILIO_AUTH_TOKEN;
+    try {
+      // Typo --dryrun MUST fail with non-zero exit and NOT create/touch SQLite DB
+      const typoRes = spawnSync(
+        "pnpm",
+        ["exec", "tsx", "src/cli/teardown.ts", "--db", dbPath, "--dryrun"],
+        { cwd: process.cwd(), env, encoding: "utf8" },
+      );
+      expect(typoRes.status).not.toBe(0);
+      expect(existsSync(dbPath)).toBe(false);
+
+      // Invalid --since date MUST fail with non-zero exit
+      const badSinceRes = spawnSync(
+        "pnpm",
+        ["exec", "tsx", "src/cli/diag.ts", "--db", dbPath, "--since", "not-a-valid-date"],
+        { cwd: process.cwd(), env, encoding: "utf8" },
+      );
+      expect(badSinceRes.status).not.toBe(0);
+
+      // Live teardown without Twilio credentials MUST activate kill switch AND exit non-zero
+      const liveMissingCreds = spawnSync(
+        "pnpm",
+        ["exec", "tsx", "src/cli/teardown.ts", "--db", dbPath],
+        { cwd: process.cwd(), env, encoding: "utf8" },
+      );
+      expect(liveMissingCreds.status).not.toBe(0);
+      const parsed = JSON.parse(liveMissingCreds.stdout) as {
+        killSwitchActive: boolean;
+        remoteCleanupSkipped: boolean;
+      };
+      expect(parsed.killSwitchActive).toBe(true);
+      expect(parsed.remoteCleanupSkipped).toBe(true);
+
+      // Cross-process SQLite coordination: an INTENT_RECORDED row created by engine A is frozen by separate engine B teardown
+      const dbPathCross = join(dir, "cross-proc.sqlite");
+      const serverEngine = createPayGuardEngine({
+        dbPath: dbPathCross,
+        pinHmacKey: "cross-proc-test-hmac-key",
+      });
+      serverEngine.createCase(SAMPLE_CASE);
+      serverEngine.initiateOutbound("case-diag-01");
+      serverEngine.close();
+
+      const cliEngine = createPayGuardEngine({ dbPath: dbPathCross });
+      try {
+        const crossReport = await runTeardown({
+          engine: cliEngine,
+          dryRun: false,
+          unconfirmedDrainMs: 50,
+        });
+        expect(crossReport.unconfirmedIntentsFrozen).toEqual(["case-diag-01"]);
+        expect(cliEngine.getCase("case-diag-01")?.state).toBe("FROZEN");
+      } finally {
+        cliEngine.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

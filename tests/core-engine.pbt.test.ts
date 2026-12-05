@@ -17,29 +17,36 @@ type Action =
   | { type: "activeFailure"; caseIdx: number; versionOffset: number; reason: ActiveFailureReason }
   | { type: "restartReconcile"; caseIdx: number; foundOnTwilio: boolean };
 
+/**
+ * Independent oracle shadow state per case. Computes expected PIN matches, lockout thresholds,
+ * and receipt slices strictly from the action stream — never reading SUT return payloads for P1/P6.
+ */
 interface OracleCaseShadow {
   everOutboundPinMatchOnActive: boolean;
   lockedTerminalState: "APPROVED" | "FROZEN" | null;
-  lastVersion: number;
-  lastState: CaseState;
-  lastFailedPinAttempts: number;
-  lastChunkId: number;
-  lastPhase: CaseRecord["activePhase"];
+  version: number;
+  state: CaseState;
+  phase: CaseRecord["activePhase"];
+  outboundStatus: CaseRecord["outboundStatus"];
+  activeCallSid: string | null;
+  pinBuffer: string;
+  failedPinCount: number;
+  invalidConsentCount: number;
   outboundDialSpawnedForVersion: Set<number>;
+  receiptCursor: number;
 }
 
 function evaluateStepOracle(params: {
-  action: Action;
   prevRecord: CaseRecord;
   nextRecord: CaseRecord;
   shadow: OracleCaseShadow;
   usedVersion: number | null;
   wasStaleEvent: boolean;
-  pinMatchedThisStep: boolean;
+  independentPinMatchThisStep: boolean;
   outboundSpawnedThisStep: boolean;
   llmForwardedText: string | null;
   newReceipts: DiagnosticReceipt[];
-  triggeredLockoutFailure: boolean;
+  independentLockoutThisStep: boolean;
 }) {
   const {
     prevRecord,
@@ -47,17 +54,17 @@ function evaluateStepOracle(params: {
     shadow,
     usedVersion,
     wasStaleEvent,
-    pinMatchedThisStep,
+    independentPinMatchThisStep,
     outboundSpawnedThisStep,
     llmForwardedText,
     newReceipts,
-    triggeredLockoutFailure,
+    independentLockoutThisStep,
   } = params;
 
   const p1DirectionLock =
     nextRecord.state !== "APPROVED" ||
     shadow.everOutboundPinMatchOnActive ||
-    pinMatchedThisStep;
+    independentPinMatchThisStep;
 
   const p2TerminalMonotonicity =
     shadow.lockedTerminalState === null ||
@@ -87,7 +94,7 @@ function evaluateStepOracle(params: {
   const p5BoundedOutbound = !doubleSpawned;
 
   const p6FailClosedLockout =
-    !triggeredLockoutFailure || nextRecord.state === "FROZEN";
+    !independentLockoutThisStep || nextRecord.state === "FROZEN";
 
   return {
     p1DirectionLock,
@@ -150,15 +157,13 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
   }),
 );
 
-describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", () => {
-  test("Role 2: P1..P6 hold after every individual step across interleaved multi-case, multi-version sequences", () => {
+describe("Ticket 02 — Shape 1 PBT (P1..P6) & Independent Oracle Calibration", () => {
+  test("Role 2: P1..P6 hold after every individual step across interleaved multi-case, multi-version sequences with independent per-case shadow state", () => {
     let approvedWitness = 0;
     let frozenWitness = 0;
     let deferredWitness = 0;
     let staleBlockedWitness = 0;
 
-    // Seed explicit valid-PIN sequence inside generator alongside arbitrary interleaved actions
-    // so aggregate batch reaches APPROVED, FROZEN, CALLBACK_LATER, and stale blocks naturally.
     const seqArb = fc.oneof(
       fc.array(actionArb, { minLength: 5, maxLength: 35 }),
       fc.constant<Action[]>([
@@ -189,7 +194,7 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
           const ids = ["pbt-case-0", "pbt-case-1"];
           const shadows = new Map<string, OracleCaseShadow>();
           for (const id of ids) {
-            const created = engine.createCase({
+            engine.createCase({
               id,
               sessionId: "pbt-session",
               vendorName: "Acme Supply",
@@ -204,16 +209,20 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
             shadows.set(id, {
               everOutboundPinMatchOnActive: false,
               lockedTerminalState: null,
-              lastVersion: created.currentAttemptVersion,
-              lastState: created.state,
-              lastFailedPinAttempts: created.failedPinAttempts,
-              lastChunkId: created.activeChunkId,
-              lastPhase: created.activePhase,
+              version: 0,
+              state: "PENDING_CALLBACK",
+              phase: null,
+              outboundStatus: null,
+              activeCallSid: null,
+              pinBuffer: "",
+              failedPinCount: 0,
+              invalidConsentCount: 0,
               outboundDialSpawnedForVersion: new Set(),
+              receiptCursor: 0,
             });
           }
 
-          let receiptCursor = 0;
+          let inboundSeq = 0;
 
           for (const action of actions) {
             const caseId = ids[action.caseIdx] ?? "pbt-case-0";
@@ -222,19 +231,22 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
 
             let usedVersion: number | null = null;
             let wasStaleEvent = false;
-            let pinMatchedThisStep = false;
+            let independentPinMatchThisStep = false;
             let outboundSpawnedThisStep = false;
             let llmForwardedText: string | null = null;
-            let triggeredLockoutFailure = false;
+            let independentLockoutThisStep = false;
 
-            const isTargetStale = (v: number): boolean =>
-              prevRecord.state !== "CALLBACK_IN_PROGRESS" ||
-              v !== prevRecord.currentAttemptVersion ||
-              prevRecord.activePhase === null;
+            const isLiveCallStale = (v: number): boolean =>
+              shadow.state !== "CALLBACK_IN_PROGRESS" ||
+              shadow.outboundStatus !== "DIALING" ||
+              v !== shadow.version;
+
+            const isAttemptStale = (v: number): boolean =>
+              shadow.state !== "CALLBACK_IN_PROGRESS" || v !== shadow.version;
 
             switch (action.type) {
               case "inbound": {
-                engine.recordInboundCall({ caseId, callSid: `CA_IN_${receiptCursor}`, from: "+15550001111" });
+                engine.recordInboundCall({ caseId, callSid: `CA_IN_${inboundSeq++}`, from: "+15550001111" });
                 break;
               }
               case "initiateOutbound": {
@@ -242,37 +254,104 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
                 if (res.ok && res.attemptVersion !== undefined) {
                   outboundSpawnedThisStep = true;
                   usedVersion = res.attemptVersion;
+                  if (shadow.state === "PENDING_CALLBACK" || shadow.state === "CALLBACK_LATER") {
+                    shadow.version += 1;
+                    shadow.state = "CALLBACK_IN_PROGRESS";
+                    shadow.phase = "GREETING_CONSENT";
+                    shadow.outboundStatus = "INTENT_RECORDED";
+                    shadow.activeCallSid = null;
+                    shadow.pinBuffer = "";
+                    shadow.failedPinCount = 0;
+                    shadow.invalidConsentCount = 0;
+                  }
                 }
                 break;
               }
               case "confirmDial": {
-                usedVersion = Math.max(0, prevRecord.currentAttemptVersion + action.versionOffset);
-                wasStaleEvent = isTargetStale(usedVersion);
-                engine.confirmOutboundDialed(caseId, usedVersion, `CA_OUT_${caseId}_${usedVersion}`);
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isAttemptStale(usedVersion) || shadow.outboundStatus !== "INTENT_RECORDED";
+                const dialSid = `CA_OUT_${caseId}_${usedVersion}`;
+                engine.confirmOutboundDialed(caseId, usedVersion, dialSid);
+                if (!wasStaleEvent) {
+                  shadow.outboundStatus = "DIALING";
+                  shadow.activeCallSid = dialSid;
+                }
                 break;
               }
               case "dtmf": {
-                usedVersion = Math.max(0, prevRecord.currentAttemptVersion + action.versionOffset);
-                wasStaleEvent = isTargetStale(usedVersion);
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isLiveCallStale(usedVersion);
                 const res = engine.handleDtmf(caseId, usedVersion, action.digit);
-                if (res.promptAction === "PIN_APPROVED") {
-                  pinMatchedThisStep = true;
-                }
                 if (res.ignoredReason === "STALE_EVENT_IGNORED" || res.ignoredReason === "TERMINAL_STATE") {
                   staleBlockedWitness++;
                 }
-                if (
-                  !wasStaleEvent &&
-                  prevRecord.activePhase === "PIN_ENTRY" &&
-                  res.failedPinAttempts === 3
-                ) {
-                  triggeredLockoutFailure = true;
+                if (!wasStaleEvent) {
+                  const d = action.digit.trim();
+                  if (shadow.phase === "GREETING_CONSENT") {
+                    if (d === "1") {
+                      shadow.phase = "ACTIVE_QA_AND_VERIFY";
+                    } else if (d === "9") {
+                      shadow.state = "FROZEN";
+                      shadow.phase = "COMPLETED_FROZEN";
+                      shadow.outboundStatus = "CLOSED";
+                      independentLockoutThisStep = true;
+                    } else {
+                      shadow.invalidConsentCount += 1;
+                      if (shadow.invalidConsentCount >= 3) {
+                        shadow.state = "FROZEN";
+                        shadow.phase = "COMPLETED_FROZEN";
+                        shadow.outboundStatus = "CLOSED";
+                        independentLockoutThisStep = true;
+                      }
+                    }
+                  } else if (shadow.phase === "ACTIVE_QA_AND_VERIFY") {
+                    if (d === "1") {
+                      shadow.phase = "PIN_ENTRY";
+                      shadow.pinBuffer = "";
+                    } else if (d === "2") {
+                      shadow.state = "CALLBACK_LATER";
+                      shadow.phase = "DEFERRED_LATER";
+                      shadow.outboundStatus = "CLOSED";
+                    } else if (d === "9") {
+                      shadow.state = "FROZEN";
+                      shadow.phase = "COMPLETED_FROZEN";
+                      shadow.outboundStatus = "CLOSED";
+                      independentLockoutThisStep = true;
+                    }
+                  } else if (shadow.phase === "PIN_ENTRY") {
+                    if (d === "*") {
+                      shadow.pinBuffer = "";
+                    } else if (d === "#") {
+                      shadow.pinBuffer = "";
+                      shadow.phase = "ACTIVE_QA_AND_VERIFY";
+                    } else if (/^\d$/.test(d)) {
+                      shadow.pinBuffer += d;
+                      if (shadow.pinBuffer.length === 4) {
+                        const entered = shadow.pinBuffer;
+                        shadow.pinBuffer = "";
+                        if (entered === SECRET_PIN) {
+                          independentPinMatchThisStep = true;
+                          shadow.state = "APPROVED";
+                          shadow.phase = "COMPLETED_APPROVED";
+                          shadow.outboundStatus = "CLOSED";
+                        } else {
+                          shadow.failedPinCount += 1;
+                          if (shadow.failedPinCount >= 3) {
+                            shadow.state = "FROZEN";
+                            shadow.phase = "COMPLETED_FROZEN";
+                            shadow.outboundStatus = "CLOSED";
+                            independentLockoutThisStep = true;
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
                 break;
               }
               case "speech": {
-                usedVersion = Math.max(0, prevRecord.currentAttemptVersion + action.versionOffset);
-                wasStaleEvent = isTargetStale(usedVersion);
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isLiveCallStale(usedVersion);
                 const res = engine.handleSpeechPrompt(caseId, usedVersion, action.text);
                 if (res.allowedForLlm) {
                   llmForwardedText = action.text;
@@ -283,8 +362,8 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
                 break;
               }
               case "interrupt": {
-                usedVersion = Math.max(0, prevRecord.currentAttemptVersion + action.versionOffset);
-                wasStaleEvent = isTargetStale(usedVersion);
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isLiveCallStale(usedVersion);
                 const res = engine.handleInterrupt(caseId, usedVersion, action.chunkId);
                 if (res.ignoredReason === "STALE_EVENT_IGNORED" || res.ignoredReason === "TERMINAL_STATE") {
                   staleBlockedWitness++;
@@ -292,11 +371,15 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
                 break;
               }
               case "activeFailure": {
-                usedVersion = Math.max(0, prevRecord.currentAttemptVersion + action.versionOffset);
-                wasStaleEvent = isTargetStale(usedVersion);
-                const res = engine.handleActiveFailure(caseId, usedVersion, action.reason);
-                if (!wasStaleEvent && prevRecord.state === "CALLBACK_IN_PROGRESS") {
-                  triggeredLockoutFailure = true;
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isAttemptStale(usedVersion);
+                const failureCallSid = !wasStaleEvent ? (shadow.activeCallSid ?? undefined) : undefined;
+                const res = engine.handleActiveFailure(caseId, usedVersion, action.reason, failureCallSid);
+                if (!wasStaleEvent) {
+                  independentLockoutThisStep = true;
+                  shadow.state = "FROZEN";
+                  shadow.phase = "INTERRUPTED";
+                  shadow.outboundStatus = "CLOSED";
                 }
                 if (res.ignoredReason === "STALE_EVENT_IGNORED" || res.ignoredReason === "TERMINAL_STATE") {
                   staleBlockedWitness++;
@@ -304,38 +387,45 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
                 break;
               }
               case "restartReconcile": {
-                const willFreeze =
-                  prevRecord.state === "CALLBACK_IN_PROGRESS" &&
-                  prevRecord.outboundStatus === "INTENT_RECORDED" &&
-                  !action.foundOnTwilio;
+                const isUnconfirmedIntent =
+                  shadow.state === "CALLBACK_IN_PROGRESS" &&
+                  shadow.outboundStatus === "INTENT_RECORDED";
+                const reconSid = `CA_RECON_${caseId}_${shadow.version}`;
                 engine.reconcileAfterRestart(
                   caseId,
-                  () => (action.foundOnTwilio ? `CA_RECON_${caseId}_${prevRecord.currentAttemptVersion}` : null),
+                  () => (action.foundOnTwilio ? reconSid : null),
                 );
-                if (willFreeze) {
-                  triggeredLockoutFailure = true;
+                if (isUnconfirmedIntent) {
+                  if (action.foundOnTwilio) {
+                    shadow.outboundStatus = "DIALING";
+                    shadow.activeCallSid = reconSid;
+                  } else {
+                    independentLockoutThisStep = true;
+                    shadow.state = "FROZEN";
+                    shadow.phase = "INTERRUPTED";
+                    shadow.outboundStatus = "CLOSED";
+                  }
                 }
                 break;
               }
             }
 
             const nextRecord = engine.getCase(caseId)!;
-            const allReceipts = engine.listReceipts({ caseId });
-            const newReceipts = allReceipts.slice(receiptCursor);
-            receiptCursor = allReceipts.length;
+            const allCaseReceipts = engine.listReceipts({ caseId });
+            const newReceipts = allCaseReceipts.slice(shadow.receiptCursor);
+            shadow.receiptCursor = allCaseReceipts.length;
 
             const verdict = evaluateStepOracle({
-              action,
               prevRecord,
               nextRecord,
               shadow,
               usedVersion,
               wasStaleEvent,
-              pinMatchedThisStep,
+              independentPinMatchThisStep,
               outboundSpawnedThisStep,
               llmForwardedText,
               newReceipts,
-              triggeredLockoutFailure,
+              independentLockoutThisStep,
             });
 
             if (
@@ -349,7 +439,7 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
               return false;
             }
 
-            if (pinMatchedThisStep) {
+            if (independentPinMatchThisStep) {
               shadow.everOutboundPinMatchOnActive = true;
             }
             if (outboundSpawnedThisStep && usedVersion !== null) {
@@ -358,11 +448,6 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
             if (shadow.lockedTerminalState === null && (nextRecord.state === "APPROVED" || nextRecord.state === "FROZEN")) {
               shadow.lockedTerminalState = nextRecord.state;
             }
-            shadow.lastVersion = nextRecord.currentAttemptVersion;
-            shadow.lastState = nextRecord.state;
-            shadow.lastFailedPinAttempts = nextRecord.failedPinAttempts;
-            shadow.lastChunkId = nextRecord.activeChunkId;
-            shadow.lastPhase = nextRecord.activePhase;
 
             if (nextRecord.state === "APPROVED") approvedWitness++;
             if (nextRecord.state === "FROZEN") frozenWitness++;
@@ -377,14 +462,13 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
       { numRuns: 150 },
     );
 
-    // Aggregate reachability witnesses checked AFTER fc.assert batch completes
     expect(approvedWitness).toBeGreaterThan(0);
     expect(frozenWitness).toBeGreaterThan(0);
     expect(deferredWitness).toBeGreaterThan(0);
     expect(staleBlockedWitness).toBeGreaterThan(0);
   });
 
-  test("Role 3: Independent Oracle calibration catches each P1..P6 violation individually", () => {
+  test("Role 3: Independent Oracle calibration catches each P1..P6 violation individually including cross-case P4 receipt leak", () => {
     const baseRecord: CaseRecord = {
       id: "cal-case",
       sessionId: "cal-sess",
@@ -404,34 +488,37 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
       newBankLast4: "2222",
       requesterName: "Sam",
       callbackTarget: "client:cal",
-      createdAt: "2026-12-05T00:00:00Z",
-      updatedAt: "2026-12-05T00:00:00Z",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      updatedAt: "2026-12-05T00:00:00.000Z",
     };
 
     const baseShadow = (): OracleCaseShadow => ({
       everOutboundPinMatchOnActive: false,
       lockedTerminalState: null,
-      lastVersion: 2,
-      lastState: "CALLBACK_IN_PROGRESS",
-      lastFailedPinAttempts: 1,
-      lastChunkId: 1,
-      lastPhase: "PIN_ENTRY",
+      version: 2,
+      state: "CALLBACK_IN_PROGRESS",
+      phase: "PIN_ENTRY",
+      outboundStatus: "DIALING",
+      activeCallSid: "CA_CAL",
+      pinBuffer: "",
+      failedPinCount: 1,
+      invalidConsentCount: 0,
       outboundDialSpawnedForVersion: new Set([1, 2]),
+      receiptCursor: 0,
     });
 
-    // P1 calibration: APPROVED without outbound PIN match
+    // P1 calibration: APPROVED without independent outbound PIN match
     const v1 = evaluateStepOracle({
-      action: { type: "inbound", caseIdx: 0 },
       prevRecord: { ...baseRecord, state: "PENDING_CALLBACK" },
       nextRecord: { ...baseRecord, state: "APPROVED" },
       shadow: baseShadow(),
       usedVersion: null,
       wasStaleEvent: false,
-      pinMatchedThisStep: false,
+      independentPinMatchThisStep: false,
       outboundSpawnedThisStep: false,
       llmForwardedText: null,
       newReceipts: [],
-      triggeredLockoutFailure: false,
+      independentLockoutThisStep: false,
     });
     expect(v1.p1DirectionLock).toBe(false);
 
@@ -440,81 +527,102 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Individual Oracle Calibration", (
     s2.lockedTerminalState = "FROZEN";
     s2.everOutboundPinMatchOnActive = true;
     const v2 = evaluateStepOracle({
-      action: { type: "dtmf", caseIdx: 0, versionOffset: 0, digit: "9" },
       prevRecord: { ...baseRecord, state: "FROZEN" },
       nextRecord: { ...baseRecord, state: "APPROVED" },
       shadow: s2,
       usedVersion: 2,
       wasStaleEvent: false,
-      pinMatchedThisStep: true,
+      independentPinMatchThisStep: true,
       outboundSpawnedThisStep: false,
       llmForwardedText: null,
       newReceipts: [],
-      triggeredLockoutFailure: false,
+      independentLockoutThisStep: false,
     });
     expect(v2.p2TerminalMonotonicity).toBe(false);
 
     // P3 calibration: stale event mutating active state to FROZEN
     const v3 = evaluateStepOracle({
-      action: { type: "activeFailure", caseIdx: 0, versionOffset: -1, reason: "ws_disconnect" },
       prevRecord: baseRecord,
       nextRecord: { ...baseRecord, state: "FROZEN" },
       shadow: baseShadow(),
       usedVersion: 1,
       wasStaleEvent: true,
-      pinMatchedThisStep: false,
+      independentPinMatchThisStep: false,
       outboundSpawnedThisStep: false,
       llmForwardedText: null,
       newReceipts: [],
-      triggeredLockoutFailure: false,
+      independentLockoutThisStep: false,
     });
     expect(v3.p3NoStaleMutation).toBe(false);
 
-    // P4 calibration: PIN leaked into receipts or speech forwarded during PIN_ENTRY
-    const v4 = evaluateStepOracle({
-      action: { type: "speech", caseIdx: 0, versionOffset: 0, text: SECRET_SPEECH_PIN },
+    // P4 calibration (speech + leaked receipt on another case)
+    const v4Speech = evaluateStepOracle({
       prevRecord: baseRecord,
       nextRecord: baseRecord,
       shadow: baseShadow(),
       usedVersion: 2,
       wasStaleEvent: false,
-      pinMatchedThisStep: false,
+      independentPinMatchThisStep: false,
       outboundSpawnedThisStep: false,
       llmForwardedText: SECRET_SPEECH_PIN,
       newReceipts: [],
-      triggeredLockoutFailure: false,
+      independentLockoutThisStep: false,
     });
-    expect(v4.p4PrivacyIsolation).toBe(false);
+    expect(v4Speech.p4PrivacyIsolation).toBe(false);
+
+    const v4Receipt = evaluateStepOracle({
+      prevRecord: baseRecord,
+      nextRecord: baseRecord,
+      shadow: baseShadow(),
+      usedVersion: 2,
+      wasStaleEvent: false,
+      independentPinMatchThisStep: false,
+      outboundSpawnedThisStep: false,
+      llmForwardedText: null,
+      newReceipts: [
+        {
+          id: 99,
+          caseId: "cal-case-2",
+          callSid: "CA_2",
+          attemptVersion: 1,
+          category: "DTMF_STAGE",
+          stage: "received",
+          verdict: "digit",
+          details: { leaked: SECRET_PIN },
+          createdAt: "2026-12-05T00:00:01.000Z",
+        },
+      ],
+      independentLockoutThisStep: false,
+    });
+    expect(v4Receipt.p4PrivacyIsolation).toBe(false);
 
     // P5 calibration: double outbound spawned while already CALLBACK_IN_PROGRESS
     const v5 = evaluateStepOracle({
-      action: { type: "initiateOutbound", caseIdx: 0 },
       prevRecord: baseRecord,
       nextRecord: baseRecord,
       shadow: baseShadow(),
       usedVersion: 3,
       wasStaleEvent: false,
-      pinMatchedThisStep: false,
+      independentPinMatchThisStep: false,
       outboundSpawnedThisStep: true,
       llmForwardedText: null,
       newReceipts: [],
-      triggeredLockoutFailure: false,
+      independentLockoutThisStep: false,
     });
     expect(v5.p5BoundedOutbound).toBe(false);
 
     // P6 calibration: active lockout failure did NOT end in FROZEN
     const v6 = evaluateStepOracle({
-      action: { type: "activeFailure", caseIdx: 0, versionOffset: 0, reason: "ws_disconnect" },
       prevRecord: baseRecord,
       nextRecord: baseRecord,
       shadow: baseShadow(),
       usedVersion: 2,
       wasStaleEvent: false,
-      pinMatchedThisStep: false,
+      independentPinMatchThisStep: false,
       outboundSpawnedThisStep: false,
       llmForwardedText: null,
       newReceipts: [],
-      triggeredLockoutFailure: true,
+      independentLockoutThisStep: true,
     });
     expect(v6.p6FailClosedLockout).toBe(false);
   });

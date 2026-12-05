@@ -1,19 +1,18 @@
 import { createPayGuardEngine } from "../core/engine.js";
 import { runTeardown } from "../ops/teardown.js";
 import { createTwilioRestAdminAdapter } from "../ops/twilio-admin-adapter.js";
-
-function parseFlag(argv: string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx === -1) return undefined;
-  return argv[idx + 1];
-}
+import { parseStrictArgs } from "./parse-args.js";
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const dryRun = argv.includes("--dry-run");
-  const releaseNumber = argv.includes("--release-number");
-  const phoneNumberSid = parseFlag(argv, "--phone-sid") ?? process.env.TWILIO_PHONE_NUMBER_SID;
-  const dbPath = parseFlag(argv, "--db") ?? process.env.PAYGUARD_DB_PATH ?? "payguard.sqlite";
+  const parsed = parseStrictArgs(process.argv.slice(2), {
+    booleanFlags: ["--dry-run", "--release-number"],
+    valueFlags: ["--phone-sid", "--db"],
+  });
+
+  const dryRun = parsed.booleans["--dry-run"] ?? false;
+  const releaseNumber = parsed.booleans["--release-number"] ?? false;
+  const phoneNumberSid = parsed.values["--phone-sid"] ?? process.env.TWILIO_PHONE_NUMBER_SID;
+  const dbPath = parsed.values["--db"] ?? process.env.PAYGUARD_DB_PATH ?? "payguard.sqlite";
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
 
@@ -32,6 +31,10 @@ async function main(): Promise<void> {
       secretsToRedact: authToken ? [authToken] : [],
     });
     console.log(JSON.stringify(report, null, 2));
+
+    if (!dryRun && (report.remoteCleanupSkipped || report.errors.length > 0 || report.hangupErrors.length > 0)) {
+      process.exitCode = 1;
+    }
   } finally {
     engine.close();
   }

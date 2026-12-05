@@ -48,6 +48,11 @@ export function buildDeterministicFallback(facts: CasePublicFacts): string {
   return `For ${facts.vendorName} invoice ${facts.invoiceId}, amount ${facts.amountUsd}, changing bank account ending ${facts.oldBankLast4} to ${facts.newBankLast4}. Press 1 to enter your 4-digit PIN, press 2 to defer, or press 9 to freeze.`;
 }
 
+/**
+ * Matches spoken prefix strictly against ordered full chunk boundaries starting at activeChunkId.
+ * Returns the next chunkId to resume from only when one or more complete chunks were spoken in order;
+ * returns null on empty, partial, or ambiguous prefixes so the caller cleanly replays activeChunkId.
+ */
 export function resolveInterruptedChunk(
   chunks: ReadoutChunk[],
   activeChunkId: number,
@@ -56,8 +61,8 @@ export function resolveInterruptedChunk(
   if (typeof utteranceUntilInterrupt !== "string") {
     return null;
   }
-  const spoken = normalizeText(utteranceUntilInterrupt);
-  if (spoken.length === 0) {
+  let remaining = normalizeText(utteranceUntilInterrupt);
+  if (remaining.length === 0) {
     return null;
   }
 
@@ -68,17 +73,18 @@ export function resolveInterruptedChunk(
     if (!chunk) continue;
     const target = normalizeText(chunk.text);
     if (target.length === 0) continue;
-    if (spoken.includes(target)) {
+
+    if (remaining === target) {
       lastCompletedChunk = chunk.chunkId;
-      continue;
-    }
-    const targetWords = target.split(" ");
-    const matchedWords = targetWords.filter((w) => spoken.includes(w)).length;
-    if (targetWords.length > 0 && matchedWords / targetWords.length >= 0.85) {
-      lastCompletedChunk = chunk.chunkId;
-    } else {
+      remaining = "";
       break;
     }
+    if (remaining.startsWith(`${target} `)) {
+      lastCompletedChunk = chunk.chunkId;
+      remaining = remaining.slice(target.length + 1).trim();
+      continue;
+    }
+    break;
   }
 
   if (lastCompletedChunk === null) {

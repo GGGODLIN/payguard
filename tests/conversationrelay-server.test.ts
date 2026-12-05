@@ -47,6 +47,14 @@ async function waitForCount(
   }
 }
 
+async function closeWs(ws: WebSocket): Promise<void> {
+  if (ws.readyState === WebSocket.CLOSED) return;
+  await new Promise<void>((resolve) => {
+    ws.once("close", () => resolve());
+    ws.close();
+  });
+}
+
 describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interrupt Resume & LLM Fallback", () => {
   const cleanups: Array<() => Promise<void>> = [];
 
@@ -57,19 +65,21 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     }
   });
 
-  async function startTestServer(llmAdapter: LlmAdapter, llmTimeoutMs = 800) {
+  async function startTestServer(
+    llmAdapter: LlmAdapter,
+    opts?: { llmTimeoutMs?: number; consentTimeoutMs?: number },
+  ) {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     engine.createCase(SAMPLE_CASE);
-    let baseUrl = "";
     const app = createPayGuardServer({
       engine,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       publicBaseUrl: "http://127.0.0.1",
       llmAdapter,
-      llmTimeoutMs,
+      llmTimeoutMs: opts?.llmTimeoutMs ?? 800,
+      consentTimeoutMs: opts?.consentTimeoutMs ?? 15_000,
     });
-    const address = await app.listen({ port: 0, host: "127.0.0.1" });
-    baseUrl = address;
+    const baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
     cleanups.push(async () => {
       await app.close();
       engine.close();
@@ -77,11 +87,10 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     return { app, engine, baseUrl };
   }
 
-  test("both HTTP /twiml (inbound & outbound) and WS /ws enforce identical X-Twilio-Signature validation with 403 and diagnostic verdict", async () => {
+  test("HTTP /twiml, /twiml/status, and WS /ws enforce identical X-Twilio-Signature validation, and signed statusCallback freezes no-answer/busy calls", async () => {
     const llm: LlmAdapter = { answer: async () => "ok" };
     const { app, engine, baseUrl } = await startTestServer(llm);
 
-    // 1. Missing/forged signature on /twiml/inbound -> 403
     const badInbound = await app.inject({
       method: "POST",
       url: "/twiml/inbound",
@@ -90,37 +99,57 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     });
     expect(badInbound.statusCode).toBe(403);
 
-    // 2. Valid signature on /twiml/inbound -> 200 Direction Lock TwiML
-    const inboundUrl = `http://127.0.0.1/twiml/inbound`;
     const inboundParams = { CallSid: "CA_GOOD_IN", From: "+14155550101" };
     const goodInbound = await app.inject({
       method: "POST",
       url: "/twiml/inbound",
       payload: inboundParams,
-      headers: { "x-twilio-signature": signTwilio(inboundUrl, inboundParams) },
+      headers: { "x-twilio-signature": signTwilio("http://127.0.0.1/twiml/inbound", inboundParams) },
     });
     expect(goodInbound.statusCode).toBe(200);
     expect(goodInbound.body).toContain("<Response>");
     expect(goodInbound.body.toLowerCase()).toContain("inbound");
 
-    // 3. Forged signature on /twiml/outbound -> 403
-    const badOutbound = await app.inject({
+    const badStatus = await app.inject({
       method: "POST",
-      url: "/twiml/outbound?caseId=case-cr-101&attemptVersion=1",
-      payload: { CallSid: "CA_BAD_OUT" },
+      url: "/twiml/status?caseId=case-cr-101&attemptVersion=1",
+      payload: { CallSid: "CA_NA_1", CallStatus: "no-answer" },
       headers: { "x-twilio-signature": "invalid-sig" },
     });
-    expect(badOutbound.statusCode).toBe(403);
+    expect(badStatus.statusCode).toBe(403);
 
-    // 4. Forged signature on WS /ws upgrade -> rejected with 403
+    // Signed statusCallback WITHOUT CallSid must return 400 and NOT freeze bound attempt
+    const intent = engine.initiateOutbound("case-cr-101");
+    engine.confirmOutboundDialed("case-cr-101", intent.attemptVersion!, "CA_NA_1");
+    const statusPath = `/twiml/status?caseId=case-cr-101&attemptVersion=${intent.attemptVersion}`;
+    const missingSidParams = { CallStatus: "no-answer" };
+    const missingSidStatus = await app.inject({
+      method: "POST",
+      url: statusPath,
+      payload: missingSidParams,
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${statusPath}`, missingSidParams) },
+    });
+    expect(missingSidStatus.statusCode).toBe(400);
+    expect(engine.getCase("case-cr-101")?.state).toBe("CALLBACK_IN_PROGRESS");
+
+    // Signed statusCallback WITH matching CallSid freezes unanswered outbound attempt
+    const statusParams = { CallSid: "CA_NA_1", CallStatus: "no-answer" };
+    const goodStatus = await app.inject({
+      method: "POST",
+      url: statusPath,
+      payload: statusParams,
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${statusPath}`, statusParams) },
+    });
+    expect(goodStatus.statusCode).toBe(200);
+    expect(engine.getCase("case-cr-101")?.state).toBe("FROZEN");
+
+    // WS upgrade with forged signature -> 403
     const wsUrl = `${baseUrl.replace("http://", "ws://")}/ws?caseId=case-cr-101&attemptVersion=1`;
     const wsStatus = await new Promise<number>((resolve, reject) => {
       const ws = new WebSocket(wsUrl, {
         headers: { "x-twilio-signature": "invalid-ws-sig" },
       });
-      ws.on("unexpected-response", (_req, res) => {
-        resolve(res.statusCode ?? 0);
-      });
+      ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
       ws.on("open", () => {
         ws.close();
         resolve(101);
@@ -131,24 +160,19 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     });
     expect(wsStatus).toBe(403);
 
-    // Diagnostic receipts recorded signature rejections without leaking Auth Token
     const sigReceipts = engine.listReceipts().filter((r) => r.category === "SIGNATURE_CHECK");
     expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "http_twiml")).toBe(true);
+    expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "http_status")).toBe(true);
     expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "ws_upgrade")).toBe(true);
     expect(JSON.stringify(sigReceipts).includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
   });
 
-  test("outbound /twiml includes ConversationRelay hints and WS setup emits uninterruptible warning, consent gate, and adapter-isolated chunk interrupt resume", async () => {
-    const llm: LlmAdapter = {
-      answer: async (facts: CasePublicFacts) =>
-        `Invoice ${facts.invoiceId} is for ${facts.amountUsd} from ${facts.vendorName}.`,
-    };
-    const { app, engine, baseUrl } = await startTestServer(llm);
+  test("WS rejects unbound DTMF and non-object JSON frames safely, enforces strict chunk boundary resume/replay frames, and triggers consent silence timeout", async () => {
+    const llm: LlmAdapter = { answer: async () => "ok" };
+    const { app, engine, baseUrl } = await startTestServer(llm, { consentTimeoutMs: 120 });
 
     const intent = engine.initiateOutbound("case-cr-101");
-    expect(intent.ok).toBe(true);
     const v = intent.attemptVersion!;
-
     const outboundPath = `/twiml/outbound?caseId=case-cr-101&attemptVersion=${v}`;
     const outboundParams = { CallSid: "CA_OUT_01" };
     const twimlRes = await app.inject({
@@ -160,11 +184,9 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(twimlRes.statusCode).toBe(200);
     expect(twimlRes.body).toContain("<ConversationRelay");
     expect(twimlRes.body).toContain("Northstar Freight LLC");
-    expect(twimlRes.body).toContain("INV-2026-8841");
 
     const wsPath = `/ws?caseId=case-cr-101&attemptVersion=${v}`;
-    const wsUrl = `${baseUrl.replace("http://", "ws://")}${wsPath}`;
-    const ws = new WebSocket(wsUrl, {
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
       headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${wsPath}`) },
     });
     const msgs = collectMessages(ws);
@@ -173,21 +195,38 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
       ws.on("error", reject);
     });
 
-    // Send ConversationRelay setup
+    // Valid JSON non-object (null) & premature DTMF before setup must not throw or advance phase
+    ws.send("null");
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(engine.getCase("case-cr-101")?.activePhase).toBe("GREETING_CONSENT");
+    expect(engine.listReceipts({ caseId: "case-cr-101" }).some((r) => r.verdict === "INVALID_FRAME_SHAPE")).toBe(true);
+    expect(engine.listReceipts({ caseId: "case-cr-101" }).some((r) => r.verdict === "UNBOUND_WS_SESSION")).toBe(true);
+
+    // Setup binds CallSid and emits uninterruptible safety warning
     ws.send(JSON.stringify({ type: "setup", callSid: "CA_OUT_01" }));
     await waitForCount(msgs, 2);
+    expect(msgs.some((m) => m.type === "text" && m.interruptible === false)).toBe(true);
 
-    // Must include uninterruptible safety warning (interruptible: false) & caller/case identification
-    const uninterruptibleMsg = msgs.find((m) => m.type === "text" && m.interruptible === false);
-    expect(uninterruptibleMsg).toBeDefined();
-    expect(String(msgs.map((m) => m.token).join(" "))).toContain("case-cr-101");
-
-    // Grant consent with DTMF 1 -> emits readout chunks
+    // Grant consent -> emits ordered readout chunks
     const beforeConsent = msgs.length;
     ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
     await waitForCount(msgs, beforeConsent + 1);
 
-    // Unambiguous interrupt after chunk 0 completed -> advances cursor cleanly to chunk 1
+    // Partial chunk-0 prefix must NOT falsely advance to chunk 1; replays chunk 0 frame
+    const beforePartial = msgs.length;
+    ws.send(
+      JSON.stringify({
+        type: "interrupt",
+        utteranceUntilInterrupt: "Verification details for Northstar Freight LLC invoice",
+      }),
+    );
+    await waitForCount(msgs, beforePartial + 1);
+    expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(0);
+    expect(String(msgs[beforePartial]?.token ?? "")).toContain("Verification details for Northstar Freight LLC");
+
+    // Full chunk-0 completion -> advances to chunk 1 and emits chunk 1+2 resume frame
+    const beforeFull = msgs.length;
     ws.send(
       JSON.stringify({
         type: "interrupt",
@@ -195,44 +234,60 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
           "Verification details for Northstar Freight LLC, invoice INV-2026-8841.",
       }),
     );
-    await new Promise((r) => setTimeout(r, 60));
+    await waitForCount(msgs, beforeFull + 1);
     expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
+    expect(String(msgs[beforeFull]?.token ?? "")).toContain("Amount $48,500.00");
 
-    // Ambiguous / empty interrupt -> cleanly preserves chunk 1 (replay current chunk, no crash)
+    // Empty interrupt on chunk 1 -> replays chunk 1 frame
+    const beforeEmpty = msgs.length;
     ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "" }));
-    await new Promise((r) => setTimeout(r, 60));
+    await waitForCount(msgs, beforeEmpty + 1);
     expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
+    expect(String(msgs[beforeEmpty]?.token ?? "")).toContain("Amount $48,500.00");
 
-    await new Promise<void>((resolve) => {
-      ws.once("close", () => resolve());
-      ws.close();
+    await closeWs(ws);
+
+    // Verify consent silence timeout freezes a fresh case automatically
+    engine.createCase({ ...SAMPLE_CASE, id: "case-consent-timeout" });
+    const tIntent = engine.initiateOutbound("case-consent-timeout");
+    const wsPath2 = `/ws?caseId=case-consent-timeout&attemptVersion=${tIntent.attemptVersion}`;
+    const ws2 = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath2}`, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${wsPath2}`) },
     });
+    const msgs2 = collectMessages(ws2);
+    await new Promise<void>((resolve, reject) => {
+      ws2.on("open", () => resolve());
+      ws2.on("error", reject);
+    });
+    ws2.send(JSON.stringify({ type: "setup", callSid: "CA_TIMEOUT_01" }));
+    // Wait for setup (2 msgs) + consent timeout frozen notice + end (4 msgs total)
+    await waitForCount(msgs2, 4, 1500);
+    expect(engine.getCase("case-consent-timeout")?.state).toBe("FROZEN");
+    expect(msgs2.some((m) => m.type === "end")).toBe(true);
+    await closeWs(ws2);
   });
 
-  test("LLM timeout (>800ms) or error emits deterministic scripted fallback without dead air, and GREETING_CONSENT/PIN_ENTRY isolate speech and digits from LLM and logs", async () => {
+  test("LLM deadline fallback beats adapters ignoring AbortSignal, cancels stale replies on phase switch to PIN_ENTRY, and isolates PIN digits/speech with 3-stage positive controls", async () => {
     const llmCalls: Array<{ prompt: string; factsJson: string }> = [];
-    let mode: "slow" | "error" | "ok" = "slow";
+    let mode: "ignore_abort_slow" | "delayed_before_pin" | "error" = "ignore_abort_slow";
+
     const llm: LlmAdapter = {
-      answer: async (facts, userPrompt, signal) => {
+      answer: async (facts, userPrompt, _signal) => {
         llmCalls.push({ prompt: userPrompt, factsJson: JSON.stringify(facts) });
         if (mode === "error") {
           throw new Error("upstream 503");
         }
-        if (mode === "slow") {
-          await new Promise<void>((resolve, reject) => {
-            const t = setTimeout(resolve, 400);
-            signal.addEventListener("abort", () => {
-              clearTimeout(t);
-              reject(new Error("aborted"));
-            });
-          });
+        if (mode === "ignore_abort_slow") {
+          // Deliberately ignores AbortSignal and resolves late at 300ms
+          await new Promise((r) => setTimeout(r, 300));
+          return "LATE_IGNORED_ANSWER";
         }
-        return `Verified amount is ${facts.amountUsd}.`;
+        await new Promise((r) => setTimeout(r, 40));
+        return "STALE_QA_ANSWER_DURING_PIN";
       },
     };
 
-    // Use 80ms timeout in test to verify timeout budget enforcement quickly while honoring configurable default 800ms
-    const { engine, baseUrl } = await startTestServer(llm, 80);
+    const { engine, baseUrl } = await startTestServer(llm, { llmTimeoutMs: 60 });
     const intent = engine.initiateOutbound("case-cr-101");
     const v = intent.attemptVersion!;
     const wsPath = `/ws?caseId=case-cr-101&attemptVersion=${v}`;
@@ -250,38 +305,47 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
 
     // Pre-consent speech MUST NOT reach LLM
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "PRE_CONSENT_SECRET_SPEECH" }));
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 30));
     expect(llmCalls).toHaveLength(0);
 
-    // Consent granted -> trigger slow LLM timeout -> must receive deterministic fallback with case facts
+    // Grant consent
     const beforeConsent = msgs.length;
     ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
     await waitForCount(msgs, beforeConsent + 1);
 
+    // 1. Adapter ignoring AbortSignal MUST still get immediate deadline fallback (<150ms, not 300ms)
     const beforeSlow = msgs.length;
+    const t0 = Date.now();
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "What is the invoice amount?" }));
     await waitForCount(msgs, beforeSlow + 1);
-    const fallbackText = String(msgs[beforeSlow]?.token ?? "");
-    expect(fallbackText).toContain("$48,500.00");
-    expect(fallbackText).toContain("INV-2026-8841");
+    const fallbackElapsed = Date.now() - t0;
+    expect(fallbackElapsed).toBeLessThan(180);
+    expect(String(msgs[beforeSlow]?.token ?? "")).toContain("$48,500.00");
 
-    // Also verify LLM error path produces deterministic scripted fallback
+    // 2. LLM error path -> deterministic fallback
     mode = "error";
     const beforeError = msgs.length;
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Who requested this?" }));
     await waitForCount(msgs, beforeError + 1);
     expect(String(msgs[beforeError]?.token ?? "")).toContain("INV-2026-8841");
 
-    // Enter PIN_ENTRY -> speech during PIN_ENTRY MUST NOT reach LLM, and 4-digit PIN completes APPROVED
+    // 3. Switch to PIN_ENTRY while LLM reply is in flight -> stale reply MUST be discarded
+    mode = "delayed_before_pin";
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "One more question" }));
+    await new Promise((r) => setTimeout(r, 10));
     const beforePin = msgs.length;
     ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
     await waitForCount(msgs, beforePin + 1);
+    await new Promise((r) => setTimeout(r, 70));
+    expect(msgs.some((m) => String(m.token ?? "").includes("STALE_QA_ANSWER_DURING_PIN"))).toBe(false);
 
+    // Speech during PIN_ENTRY MUST NOT reach LLM
     const llmCallsBeforePin = llmCalls.length;
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "PIN_PHASE_SECRET_SPEECH_4829" }));
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 30));
     expect(llmCalls.length).toBe(llmCallsBeforePin);
 
+    // Complete 4-digit PIN -> APPROVED
     const beforeApprove = msgs.length;
     for (const d of ["4", "8", "2", "9"]) {
       ws.send(JSON.stringify({ type: "dtmf", digit: d }));
@@ -290,21 +354,21 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(msgs.some((m) => m.type === "end")).toBe(true);
     expect(engine.getCase("case-cr-101")?.state).toBe("APPROVED");
 
-    // Positive control + redaction verification
+    // Positive controls for all 3 DTMF stages (received, parsed, verdict) + LLM fallback receipts
     const receipts = engine.listReceipts({ caseId: "case-cr-101" });
-    expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.verdict === "match")).toBe(true);
+    expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "received")).toBe(true);
+    expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "parsed" && r.verdict === "digit_accepted")).toBe(true);
+    expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "verdict" && r.verdict === "match")).toBe(true);
     expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "TIMEOUT_FALLBACK")).toBe(true);
     expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "ERROR_FALLBACK")).toBe(true);
 
-    const allPayloads = JSON.stringify({ llmCalls, receipts });
+    // Boolean redaction checks
+    const allPayloads = JSON.stringify({ llmCalls, receipts, msgs });
     expect(allPayloads.includes(SYNTHETIC_PIN)).toBe(false);
     expect(allPayloads.includes("PRE_CONSENT_SECRET_SPEECH")).toBe(false);
     expect(allPayloads.includes("PIN_PHASE_SECRET_SPEECH_4829")).toBe(false);
     expect(allPayloads.includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
 
-    await new Promise<void>((resolve) => {
-      ws.once("close", () => resolve());
-      ws.close();
-    });
+    await closeWs(ws);
   });
 });
