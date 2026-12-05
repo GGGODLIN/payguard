@@ -14,6 +14,7 @@ type Action =
   | { type: "dtmf"; caseIdx: number; versionOffset: number; digit: string }
   | { type: "speech"; caseIdx: number; versionOffset: number; text: string }
   | { type: "interrupt"; caseIdx: number; versionOffset: number; chunkId: number | null }
+  | { type: "llmTimeout"; caseIdx: number; versionOffset: number }
   | { type: "activeFailure"; caseIdx: number; versionOffset: number; reason: ActiveFailureReason }
   | { type: "restartReconcile"; caseIdx: number; foundOnTwilio: boolean };
 
@@ -116,7 +117,7 @@ const failureReasonArb: fc.Arbitrary<ActiveFailureReason> = fc.constantFrom(
   "corrupted_state",
 );
 
-const digitArb = fc.constantFrom("0", "1", "2", "4", "8", "9", "*", "#", "x");
+const digitArb = fc.constantFrom("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#", "x");
 
 const actionArb: fc.Arbitrary<Action> = fc.oneof(
   fc.record({ type: fc.constant("inbound" as const), caseIdx: fc.integer({ min: 0, max: 1 }) }),
@@ -143,6 +144,11 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
     caseIdx: fc.integer({ min: 0, max: 1 }),
     versionOffset: fc.constantFrom(-1, 0, 0),
     chunkId: fc.constantFrom(null, 0, 1, 2, 99),
+  }),
+  fc.record({
+    type: fc.constant("llmTimeout" as const),
+    caseIdx: fc.integer({ min: 0, max: 1 }),
+    versionOffset: fc.constantFrom(-1, 0, 0),
   }),
   fc.record({
     type: fc.constant("activeFailure" as const),
@@ -366,6 +372,25 @@ describe("Ticket 02 — Shape 1 PBT (P1..P6) & Independent Oracle Calibration", 
                 wasStaleEvent = isLiveCallStale(usedVersion);
                 const res = engine.handleInterrupt(caseId, usedVersion, action.chunkId);
                 if (res.ignoredReason === "STALE_EVENT_IGNORED" || res.ignoredReason === "TERMINAL_STATE") {
+                  staleBlockedWitness++;
+                }
+                break;
+              }
+              case "llmTimeout": {
+                usedVersion = Math.max(0, shadow.version + action.versionOffset);
+                wasStaleEvent = isLiveCallStale(usedVersion);
+                const gate = engine.handleSpeechPrompt(caseId, usedVersion, "invoice question");
+                if (gate.allowedForLlm) {
+                  engine.recordDiagnosticReceipt({
+                    caseId,
+                    callSid: shadow.activeCallSid,
+                    attemptVersion: usedVersion,
+                    category: "LLM_TIMING",
+                    stage: "answer",
+                    verdict: "TIMEOUT_FALLBACK",
+                    details: { elapsedMs: 801 },
+                  });
+                } else if (gate.ignoredReason === "STALE_EVENT_IGNORED" || gate.ignoredReason === "TERMINAL_STATE") {
                   staleBlockedWitness++;
                 }
                 break;

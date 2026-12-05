@@ -24,21 +24,16 @@ export interface DiagOptions {
   secretsToRedact?: string[];
 }
 
-export interface CorrelatedTimelineEntry {
-  source: "local" | "twilio";
-  timestamp: string;
-  callSid: string | null;
-  summary: string;
-}
+export type DiagTimelineEntry =
+  | (DiagnosticReceipt & { source: "local"; timestamp: string })
+  | (TwilioPlatformEvent & { source: "twilio" });
 
 export interface DiagReport {
   query: { sid: string | null; since: string | null };
   correlatedCaseIds: string[];
   platformStatus: "OK" | "UNKNOWN";
   platformError: string | null;
-  platformEvents: TwilioPlatformEvent[];
-  timeline: DiagnosticReceipt[];
-  correlatedEvents: CorrelatedTimelineEntry[];
+  timeline: DiagTimelineEntry[];
 }
 
 export async function runDiag(options: DiagOptions): Promise<DiagReport> {
@@ -96,18 +91,15 @@ export async function runDiag(options: DiagOptions): Promise<DiagReport> {
     platformError = "Twilio admin adapter not configured";
   }
 
-  const correlatedEvents: CorrelatedTimelineEntry[] = [
+  const timeline: DiagTimelineEntry[] = [
     ...localReceipts.map((r) => ({
+      ...r,
       source: "local" as const,
       timestamp: r.createdAt,
-      callSid: r.callSid,
-      summary: `${r.category}:${r.stage}=${r.verdict}`,
     })),
     ...platformEvents.map((ev) => ({
+      ...ev,
       source: "twilio" as const,
-      timestamp: ev.timestamp,
-      callSid: ev.callSid,
-      summary: `${ev.direction}:${ev.status}`,
     })),
   ].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
@@ -116,8 +108,6 @@ export async function runDiag(options: DiagOptions): Promise<DiagReport> {
     correlatedCaseIds: [...correlatedCaseIds].sort(),
     platformStatus,
     platformError,
-    platformEvents,
-    timeline: localReceipts,
-    correlatedEvents,
+    timeline,
   };
 }

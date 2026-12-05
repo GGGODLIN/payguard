@@ -267,15 +267,22 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     await closeWs(ws2);
   });
 
-  test("LLM deadline fallback beats adapters ignoring AbortSignal, cancels stale replies on phase switch to PIN_ENTRY, and isolates PIN digits/speech with 3-stage positive controls", async () => {
+  test("LLM TTFT deadline supports streaming first-token before timeout, beats abort-ignoring adapters, resumes interrupted clause after barge-in Q&A, blocks terminal setup reconnects, and isolates PIN digits/speech", async () => {
     const llmCalls: Array<{ prompt: string; factsJson: string }> = [];
-    let mode: "ignore_abort_slow" | "delayed_before_pin" | "error" = "ignore_abort_slow";
+    let mode: "streaming_fast_ttft" | "ignore_abort_slow" | "delayed_before_pin" | "error" = "streaming_fast_ttft";
 
     const llm: LlmAdapter = {
-      answer: async (facts, userPrompt, _signal) => {
+      answer: async (facts, userPrompt, _signal, onFirstToken) => {
         llmCalls.push({ prompt: userPrompt, factsJson: JSON.stringify(facts) });
         if (mode === "error") {
           throw new Error("upstream 503");
+        }
+        if (mode === "streaming_fast_ttft") {
+          // Emits first token at 20ms (<60ms budget), completes full answer at 90ms (>60ms) -> MUST succeed (TTFT budget!)
+          await new Promise((r) => setTimeout(r, 20));
+          onFirstToken?.();
+          await new Promise((r) => setTimeout(r, 70));
+          return "The invoice is INV-2026-8841 from Northstar Freight LLC.";
         }
         if (mode === "ignore_abort_slow") {
           // Deliberately ignores AbortSignal and resolves late at 300ms
@@ -313,7 +320,26 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
     await waitForCount(msgs, beforeConsent + 1);
 
-    // 1. Adapter ignoring AbortSignal MUST still get immediate deadline fallback (<150ms, not 300ms)
+    // 0. Interrupt mid-readout then ask barge-in question with fast TTFT (<60ms) but 90ms full completion -> succeeds AND resumes interrupted clause!
+    const beforeInterrupt = msgs.length;
+    ws.send(
+      JSON.stringify({
+        type: "interrupt",
+        utteranceUntilInterrupt: "Verification details for Northstar Freight LLC, invoice INV-2026-8841.",
+      }),
+    );
+    await waitForCount(msgs, beforeInterrupt + 1);
+
+    const beforeBargeInPrompt = msgs.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Which invoice is this?" }));
+    // Expect both the LLM answer AND the resumed verification clause
+    await waitForCount(msgs, beforeBargeInPrompt + 2);
+    expect(String(msgs[beforeBargeInPrompt]?.token ?? "")).toContain("INV-2026-8841");
+    expect(String(msgs[beforeBargeInPrompt + 1]?.token ?? "")).toContain("Resuming verification details:");
+    expect(String(msgs[beforeBargeInPrompt + 1]?.token ?? "")).toContain("Amount $48,500.00");
+
+    // 1. Adapter ignoring AbortSignal MUST still get immediate deadline fallback (<180ms, not 300ms)
+    mode = "ignore_abort_slow";
     const beforeSlow = msgs.length;
     const t0 = Date.now();
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "What is the invoice amount?" }));
@@ -354,13 +380,32 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(msgs.some((m) => m.type === "end")).toBe(true);
     expect(engine.getCase("case-cr-101")?.state).toBe("APPROVED");
 
-    // Positive controls for all 3 DTMF stages (received, parsed, verdict) + LLM fallback receipts
+    await closeWs(ws);
+
+    // 4. Reconnecting WS with same CallSid after terminal APPROVED must emit end immediately without greeting
+    const wsReconnect = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${wsPath}`) },
+    });
+    const reconnectMsgs = collectMessages(wsReconnect);
+    await new Promise<void>((resolve, reject) => {
+      wsReconnect.on("open", () => resolve());
+      wsReconnect.on("error", reject);
+    });
+    wsReconnect.send(JSON.stringify({ type: "setup", callSid: "CA_LLM_01" }));
+    await waitForCount(reconnectMsgs, 1);
+    expect(reconnectMsgs).toHaveLength(1);
+    expect(reconnectMsgs[0]?.type).toBe("end");
+    await closeWs(wsReconnect);
+
+    // Positive controls for all 3 DTMF stages (received, parsed, verdict) + LLM TTFT/fallback receipts
     const receipts = engine.listReceipts({ caseId: "case-cr-101" });
     expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "received")).toBe(true);
     expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "parsed" && r.verdict === "digit_accepted")).toBe(true);
     expect(receipts.some((r) => r.category === "DTMF_STAGE" && r.stage === "verdict" && r.verdict === "match")).toBe(true);
+    expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "OK" && typeof r.details.ttftMs === "number")).toBe(true);
     expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "TIMEOUT_FALLBACK")).toBe(true);
     expect(receipts.some((r) => r.category === "LLM_TIMING" && r.verdict === "ERROR_FALLBACK")).toBe(true);
+    expect(receipts.some((r) => r.category === "STALE_EVENT_IGNORED" && r.stage === "setup" && r.verdict === "TERMINAL_STATE")).toBe(true);
 
     // Boolean redaction checks
     const allPayloads = JSON.stringify({ llmCalls, receipts, msgs });
@@ -368,7 +413,5 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(allPayloads.includes("PRE_CONSENT_SECRET_SPEECH")).toBe(false);
     expect(allPayloads.includes("PIN_PHASE_SECRET_SPEECH_4829")).toBe(false);
     expect(allPayloads.includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
-
-    await closeWs(ws);
   });
 });

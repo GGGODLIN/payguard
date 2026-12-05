@@ -52,7 +52,7 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
   const remoteCleanupSkipped = !twilioAdmin;
 
   if (!dryRun) {
-    engine.setKillSwitch(true, "teardown");
+    engine.activateKillSwitch("teardown");
     // Drain same-process in-flight dispatches first.
     await engine.waitForInFlightDispatches();
     // Cross-process SQLite coordination: wait briefly for any external process's INTENT_RECORDED
@@ -67,14 +67,20 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
         unconfirmedIntentsFrozen.push(intent.caseId);
       }
     }
+    if (unconfirmedIntentsFrozen.length > 0) {
+      errors.push(
+        `Unconfirmed cross-process intents were force-frozen (${unconfirmedIntentsFrozen.join(", ")}); verify no delayed Twilio call remains active`,
+      );
+    }
   }
 
   if (twilioAdmin) {
-    try {
+    const scanAndHangup = async (): Promise<void> => {
       const activeCalls = await twilioAdmin.listActiveCalls();
-      activeCallsFound = activeCalls.length;
+      activeCallsFound += activeCalls.length;
       if (!dryRun) {
         for (const call of activeCalls) {
+          if (callsHungUp.includes(call.callSid)) continue;
           try {
             await twilioAdmin.hangupCall(call.callSid, call.status);
             callsHungUp.push(call.callSid);
@@ -86,24 +92,40 @@ export async function runTeardown(options: TeardownOptions): Promise<TeardownRep
           }
         }
       }
+    };
+
+    try {
+      await scanAndHangup();
+      if (!dryRun && unconfirmedIntentsFrozen.length > 0) {
+        // Second sweep catches any Twilio call that materialized right as cross-process intents froze.
+        await scanAndHangup();
+      }
     } catch (err) {
       errors.push(`listActiveCalls: ${redactErrorMessage(err, secretsToRedact)}`);
     }
 
-    if (phoneNumberSid && !dryRun) {
-      try {
-        await twilioAdmin.unbindNumberWebhooks(phoneNumberSid);
-        webhooksUnbound = true;
-      } catch (err) {
-        errors.push(`unbindNumberWebhooks: ${redactErrorMessage(err, secretsToRedact)}`);
-      }
-
-      if (releaseNumber) {
+    if (!dryRun) {
+      if (!phoneNumberSid) {
+        errors.push(
+          releaseNumber
+            ? "Missing phoneNumberSid: webhook unbind and --release-number skipped"
+            : "Missing phoneNumberSid: webhook unbind skipped",
+        );
+      } else {
         try {
-          await twilioAdmin.releasePhoneNumber(phoneNumberSid);
-          numberReleased = true;
+          await twilioAdmin.unbindNumberWebhooks(phoneNumberSid);
+          webhooksUnbound = true;
         } catch (err) {
-          errors.push(`releasePhoneNumber: ${redactErrorMessage(err, secretsToRedact)}`);
+          errors.push(`unbindNumberWebhooks: ${redactErrorMessage(err, secretsToRedact)}`);
+        }
+
+        if (releaseNumber) {
+          try {
+            await twilioAdmin.releasePhoneNumber(phoneNumberSid);
+            numberReleased = true;
+          } catch (err) {
+            errors.push(`releasePhoneNumber: ${redactErrorMessage(err, secretsToRedact)}`);
+          }
         }
       }
     }

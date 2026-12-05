@@ -12,7 +12,12 @@ import {
 } from "./chunk-adapter.js";
 
 export interface LlmAdapter {
-  answer(facts: CasePublicFacts, userPrompt: string, signal: AbortSignal): Promise<string>;
+  answer(
+    facts: CasePublicFacts,
+    userPrompt: string,
+    signal: AbortSignal,
+    onFirstToken?: () => void,
+  ): Promise<string>;
 }
 
 export interface PayGuardServerOptions {
@@ -91,15 +96,39 @@ async function raceWithDeadline(
   prompt: string,
   timeoutMs: number,
   controller: AbortController,
-): Promise<{ status: "OK"; answer: string } | { status: "TIMEOUT" | "ERROR" }> {
+): Promise<{ status: "OK"; answer: string; ttftMs: number } | { status: "TIMEOUT" | "ERROR" }> {
+  const startedAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let firstTokenAt: number | null = null;
+  let timedOut = false;
+
+  const clearTimer = (): void => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const onFirstToken = (): void => {
+    if (firstTokenAt === null && !timedOut) {
+      firstTokenAt = Date.now();
+      clearTimer();
+    }
+  };
+
   const llmPromise = llmAdapter
-    .answer(facts, prompt, controller.signal)
-    .then((answer) => ({ status: "OK" as const, answer }))
+    .answer(facts, prompt, controller.signal, onFirstToken)
+    .then((answer) => ({
+      status: "OK" as const,
+      answer,
+      ttftMs: (firstTokenAt ?? Date.now()) - startedAt,
+    }))
     .catch(() => ({ status: "ERROR" as const }));
 
   const timeoutPromise = new Promise<{ status: "TIMEOUT" }>((resolve) => {
     timer = setTimeout(() => {
+      if (firstTokenAt !== null) return;
+      timedOut = true;
       controller.abort();
       resolve({ status: "TIMEOUT" });
     }, timeoutMs);
@@ -108,7 +137,7 @@ async function raceWithDeadline(
   try {
     return await Promise.race([llmPromise, timeoutPromise]);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimer();
   }
 }
 
@@ -299,6 +328,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         let consentTimer: ReturnType<typeof setTimeout> | null = null;
         let activeLlmSeq = 0;
         let activeLlmController: AbortController | null = null;
+        let pendingResumeAfterPrompt: string | null = null;
 
         function clearConsentTimer(): void {
           if (consentTimer) {
@@ -404,6 +434,28 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             const chunks = buildReadoutChunks(facts);
 
             if (frameType === "setup") {
+              if (
+                record.state !== "CALLBACK_IN_PROGRESS" ||
+                attemptVersion !== record.currentAttemptVersion
+              ) {
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid: typeof frame.callSid === "string" ? frame.callSid.trim() || null : null,
+                  attemptVersion,
+                  category: "STALE_EVENT_IGNORED",
+                  stage: "setup",
+                  verdict:
+                    record.state === "APPROVED" || record.state === "FROZEN"
+                      ? "TERMINAL_STATE"
+                      : "STALE_VERSION",
+                  details: {
+                    currentState: record.state,
+                    currentVersion: record.currentAttemptVersion,
+                  },
+                });
+                sendRelayEnd(socket, caseId);
+                return;
+              }
               const incomingSid = typeof frame.callSid === "string" ? frame.callSid.trim() : "";
               if (!incomingSid) {
                 engine.recordDiagnosticReceipt({
@@ -469,6 +521,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
 
             if (frameType === "dtmf") {
               cancelInFlightLlm();
+              pendingResumeAfterPrompt = null;
               const digit = typeof frame.digit === "string" ? frame.digit : "";
               const res = engine.handleDtmf(caseId, attemptVersion, digit, boundCallSid);
               if (res.applied && res.attemptPhase !== "GREETING_CONSENT") {
@@ -579,6 +632,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                       .map((c) => c.text)
                       .join(" ");
                 if (text.length > 0) {
+                  pendingResumeAfterPrompt = text;
                   sendRelayText(socket, text, { interruptible: true });
                 }
               }
@@ -638,7 +692,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                   category: "LLM_TIMING",
                   stage: "answer",
                   verdict: "OK",
-                  details: { elapsedMs },
+                  details: { elapsedMs, ttftMs: outcome.ttftMs },
                 });
                 sendRelayText(socket, outcome.answer, { interruptible: true });
               } else {
@@ -653,6 +707,13 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                   details: { elapsedMs, timeoutBudgetMs: llmTimeoutMs },
                 });
                 sendRelayText(socket, buildDeterministicFallback(gate.caseFacts), {
+                  interruptible: true,
+                });
+              }
+              if (pendingResumeAfterPrompt) {
+                const resumeClause = pendingResumeAfterPrompt;
+                pendingResumeAfterPrompt = null;
+                sendRelayText(socket, `Resuming verification details: ${resumeClause}`, {
                   interruptible: true,
                 });
               }

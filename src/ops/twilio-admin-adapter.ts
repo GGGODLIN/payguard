@@ -10,7 +10,6 @@ export interface TwilioPlatformEvent {
 export interface TwilioUsageSummary {
   totalUsd: string;
   currency: string;
-  callCount: number;
 }
 
 export interface TwilioAdminAdapter {
@@ -46,38 +45,28 @@ export function createTwilioRestAdminAdapter(config: {
         const eventsApi = (callCtx as unknown as {
           events?: { list: () => Promise<Array<{ request?: Record<string, unknown>; response?: Record<string, unknown> }>> };
         }).events;
-        if (eventsApi && typeof eventsApi.list === "function") {
-          try {
-            const rawEvents = await eventsApi.list();
-            if (Array.isArray(rawEvents) && rawEvents.length > 0) {
-              return rawEvents.map((ev) => {
-                const req = ev.request ?? {};
-                const ts =
-                  typeof req.timestamp === "string"
-                    ? req.timestamp
-                    : call.dateUpdated?.toISOString() ?? new Date().toISOString();
-                const status =
-                  typeof req.call_status === "string" ? req.call_status : call.status;
-                return {
-                  callSid: call.sid,
-                  status,
-                  direction: call.direction,
-                  timestamp: ts,
-                };
-              });
-            }
-          } catch {
-            // Fall through to authoritative Call resource snapshot when Call Events API is unavailable.
-          }
+        if (!eventsApi || typeof eventsApi.list !== "function") {
+          throw new Error("Twilio Call Events API is unavailable on this SDK client");
         }
-        return [
-          {
+        const rawEvents = await eventsApi.list();
+        if (!Array.isArray(rawEvents)) {
+          throw new Error("Malformed Twilio Call Events response");
+        }
+        return rawEvents.map((ev) => {
+          const req = ev.request ?? {};
+          const ts =
+            typeof req.timestamp === "string"
+              ? req.timestamp
+              : call.dateUpdated?.toISOString() ?? new Date().toISOString();
+          const status =
+            typeof req.call_status === "string" ? req.call_status : call.status;
+          return {
             callSid: call.sid,
-            status: call.status,
+            status,
             direction: call.direction,
-            timestamp: call.dateUpdated?.toISOString() ?? new Date().toISOString(),
-          },
-        ];
+            timestamp: ts,
+          };
+        });
       }
       const calls = await client.calls.list({
         startTimeAfter: filter.since ? new Date(filter.since) : undefined,
@@ -131,12 +120,8 @@ export function createTwilioRestAdminAdapter(config: {
     },
 
     async fetchUsageSummary() {
-      const [totalRecords, callRecords] = await Promise.all([
-        client.usage.records.today.list({ category: "totalprice" }),
-        client.usage.records.today.list({ category: "calls" }),
-      ]);
+      const totalRecords = await client.usage.records.today.list({ category: "totalprice" });
       const totalRec = totalRecords.find((r) => String(r.category) === "totalprice");
-      const callsRec = callRecords.find((r) => String(r.category) === "calls");
       if (!totalRec) {
         throw new Error("Authoritative totalprice usage record missing");
       }
@@ -148,14 +133,9 @@ export function createTwilioRestAdminAdapter(config: {
       if (!currency) {
         throw new Error("Missing usage currency");
       }
-      const callCount = callsRec ? Number(callsRec.count ?? 0) : 0;
-      if (!Number.isFinite(callCount)) {
-        throw new Error("Invalid calls usage count");
-      }
       return {
         totalUsd: priceNum.toFixed(4),
         currency,
-        callCount,
       };
     },
   };

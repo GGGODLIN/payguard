@@ -83,7 +83,7 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
         hangupCall: async () => {},
         unbindNumberWebhooks: async () => {},
         releasePhoneNumber: async () => {},
-        fetchUsageSummary: async () => ({ totalUsd: "1.4200", currency: "USD", callCount: 4 }),
+        fetchUsageSummary: async () => ({ totalUsd: "1.4200", currency: "USD" }),
       };
 
       const bySid = await runDiag({
@@ -95,9 +95,11 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
 
       expect(bySid.platformStatus).toBe("OK");
       expect(bySid.correlatedCaseIds).toEqual(["case-diag-01"]);
-      expect(bySid.platformEvents).toHaveLength(1);
-      expect(bySid.correlatedEvents.some((e) => e.source === "twilio")).toBe(true);
-      expect(bySid.timeline.map((e) => e.category)).toEqual(
+      expect(bySid.timeline.some((e) => e.source === "twilio" && e.callSid === "CA_OUT_DIAG")).toBe(true);
+      const localCategories = bySid.timeline
+        .filter((e): e is Extract<(typeof bySid.timeline)[number], { source: "local" }> => e.source === "local")
+        .map((e) => e.category);
+      expect(localCategories).toEqual(
         expect.arrayContaining([
           "INBOUND_REJECTED",
           "SIGNATURE_CHECK",
@@ -148,9 +150,13 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
       });
 
       expect(failedReport.platformStatus).toBe("UNKNOWN");
-      expect(failedReport.platformEvents).toEqual([]);
+      expect(failedReport.timeline.some((e) => e.source === "twilio")).toBe(false);
       expect(failedReport.timeline.length).toBeGreaterThan(0);
-      expect(failedReport.timeline.some((r) => r.category === "DTMF_STAGE" && r.verdict === "mismatch")).toBe(true);
+      expect(
+        failedReport.timeline.some(
+          (r) => r.source === "local" && r.category === "DTMF_STAGE" && r.verdict === "mismatch",
+        ),
+      ).toBe(true);
 
       // Malformed [{}] payload must ALSO return UNKNOWN (not OK)
       const malformedAdmin: TwilioAdminAdapter = {
@@ -163,7 +169,7 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
         sid: "CA_OUT_DIAG",
       });
       expect(malformedReport.platformStatus).toBe("UNKNOWN");
-      expect(malformedReport.platformEvents).toEqual([]);
+      expect(malformedReport.timeline.some((e) => e.source === "twilio")).toBe(false);
 
       const serialized = JSON.stringify(failedReport);
       expect(serialized.includes(SYNTHETIC_PIN)).toBe(false);
@@ -318,13 +324,32 @@ describe("Ticket 04 — Diagnostic CLI (diag) & Post-Judging Teardown Command", 
 
       const cliEngine = createPayGuardEngine({ dbPath: dbPathCross });
       try {
+        let activeCallScanCount = 0;
+        const crossAdmin: TwilioAdminAdapter = {
+          fetchCallEvents: async () => [],
+          listActiveCalls: async () => {
+            activeCallScanCount++;
+            return activeCallScanCount === 2 ? [{ callSid: "CA_LATE_ARRIVAL", status: "ringing" }] : [];
+          },
+          hangupCall: async () => {},
+          unbindNumberWebhooks: async () => {},
+          releasePhoneNumber: async () => {},
+          fetchUsageSummary: async () => ({ totalUsd: "0.0500", currency: "USD" }),
+        };
         const crossReport = await runTeardown({
           engine: cliEngine,
+          twilioAdmin: crossAdmin,
+          releaseNumber: true,
           dryRun: false,
           unconfirmedDrainMs: 50,
         });
         expect(crossReport.unconfirmedIntentsFrozen).toEqual(["case-diag-01"]);
         expect(cliEngine.getCase("case-diag-01")?.state).toBe("FROZEN");
+        // Second sweep caught the late-arriving Twilio call AND missing phoneNumberSid + forced freeze both surface as errors
+        expect(activeCallScanCount).toBe(2);
+        expect(crossReport.callsHungUp).toEqual(["CA_LATE_ARRIVAL"]);
+        expect(crossReport.errors.some((e) => e.includes("Unconfirmed cross-process intents"))).toBe(true);
+        expect(crossReport.errors.some((e) => e.includes("Missing phoneNumberSid"))).toBe(true);
       } finally {
         cliEngine.close();
       }

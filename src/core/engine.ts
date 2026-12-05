@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ActiveAttemptPhase,
   ActiveFailureReason,
   AttemptPhase,
   CasePublicFacts,
@@ -413,7 +414,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     opts: { requireDialing: boolean; callSid?: string; requireCallSidMatch?: boolean },
   ): {
     status: "OK";
-    row: CaseRow;
+    row: CaseRow & { active_phase: ActiveAttemptPhase };
   } | {
     status: "FROZEN_CORRUPTED";
   } | {
@@ -518,7 +519,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         attemptPhase: row.active_phase,
       };
     }
-    return { status: "OK", row };
+    return { status: "OK", row: row as CaseRow & { active_phase: ActiveAttemptPhase } };
   }
 
   return {
@@ -529,13 +530,6 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     getCase(caseId: string): CaseRecord | null {
       const row = getCaseRow(caseId);
       return row ? mapCaseRow(row) : null;
-    },
-
-    listCasesBySession(sessionId: string): CaseRecord[] {
-      const rows = db
-        .prepare("SELECT * FROM cases WHERE session_id = ? ORDER BY created_at DESC, id ASC")
-        .all(sessionId) as unknown as CaseRow[];
-      return rows.map(mapCaseRow);
     },
 
     listReceipts(filter?: { caseId?: string; callSid?: string; since?: string }): DiagnosticReceipt[] {
@@ -992,8 +986,10 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           };
         }
 
-        if (row.active_phase === "PIN_ENTRY") {
-          const key = attemptKey(caseId, attemptVersion);
+        // Narrowed by validateLiveCallGate to ActiveAttemptPhase: remaining phase is PIN_ENTRY.
+        const _pinPhase: "PIN_ENTRY" = row.active_phase;
+        void _pinPhase;
+        const key = attemptKey(caseId, attemptVersion);
           if (cleanDigit === "*") {
             pinBuffers.delete(key);
             insertReceipt({
@@ -1161,16 +1157,6 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             failedPinAttempts: nextFailed,
             promptAction: "PIN_RETRY",
           };
-        }
-
-        freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", "dtmf:corrupted_state", "corrupted_state");
-        return {
-          applied: true,
-          caseState: "FROZEN",
-          attemptPhase: "INTERRUPTED",
-          initiatorNotice: INITIATOR_FROZEN_NOTICE,
-          promptAction: "FROZEN_NOTICE",
-        };
       });
     },
 
@@ -1220,11 +1206,6 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             details: { reason: "pin_entry_isolated" },
           });
           return { allowedForLlm: false, ignoredReason: "PIN_ENTRY_ISOLATED" };
-        }
-
-        if (row.active_phase !== "ACTIVE_QA_AND_VERIFY") {
-          freezeActiveAttempt(row, attemptVersion, "INTERRUPTED", "speech_prompt:corrupted_state", "corrupted_state");
-          return { allowedForLlm: false, ignoredReason: "CORRUPTED_STATE_FROZEN" };
         }
 
         return {
@@ -1367,21 +1348,21 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       return rows.map((r) => ({ caseId: r.id, attemptVersion: r.current_attempt_version }));
     },
 
-    setKillSwitch(active: boolean, reason = "operator_toggle"): void {
+    activateKillSwitch(reason = "teardown"): void {
       runInTransaction(() => {
         const ts = now();
         db.prepare(`
           INSERT INTO system_flags (key, value, updated_at)
-          VALUES ('kill_switch', ?, ?)
+          VALUES ('kill_switch', '1', ?)
           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        `).run(active ? "1" : "0", ts);
+        `).run(ts);
         insertReceipt({
           caseId: null,
           callSid: null,
           attemptVersion: null,
           category: "KILL_SWITCH",
-          stage: "set_kill_switch",
-          verdict: active ? "ENABLED" : "DISABLED",
+          stage: "activate_kill_switch",
+          verdict: "ENABLED",
           details: { reason },
         });
       });

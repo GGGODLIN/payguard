@@ -5,10 +5,13 @@ export type CaseState =
   | "APPROVED"
   | "FROZEN";
 
-export type AttemptPhase =
+export type ActiveAttemptPhase =
   | "GREETING_CONSENT"
   | "ACTIVE_QA_AND_VERIFY"
-  | "PIN_ENTRY"
+  | "PIN_ENTRY";
+
+export type AttemptPhase =
+  | ActiveAttemptPhase
   | "COMPLETED_APPROVED"
   | "COMPLETED_FROZEN"
   | "DEFERRED_LATER"
@@ -165,7 +168,6 @@ export interface PayGuardEngineOptions {
 export interface PayGuardEngine {
   createCase(input: CreateCaseInput): CaseRecord;
   getCase(caseId: string): CaseRecord | null;
-  listCasesBySession(sessionId: string): CaseRecord[];
   listReceipts(filter?: { caseId?: string; callSid?: string; since?: string }): DiagnosticReceipt[];
   recordInboundCall(input: {
     caseId?: string;
@@ -206,7 +208,7 @@ export interface PayGuardEngine {
   runWithOutboundDispatchGate<T>(fn: () => Promise<T>): Promise<T>;
   waitForInFlightDispatches(): Promise<void>;
   listUnconfirmedIntents(): Array<{ caseId: string; attemptVersion: number }>;
-  setKillSwitch(active: boolean, reason?: string): void;
+  activateKillSwitch(reason?: string): void;
   isKillSwitchActive(): boolean;
   recordDiagnosticReceipt(
     receipt: Omit<DiagnosticReceipt, "id" | "createdAt">,
