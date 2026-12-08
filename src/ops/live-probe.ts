@@ -26,7 +26,6 @@ export interface SelfLoopProbeInput {
 }
 
 const US_E164 = /^\+1\d{10}$/;
-const CLIENT_IDENTITY = /^[A-Za-z0-9_-]{1,64}$/;
 // Caps a forgotten probe call at two minutes of ConversationRelay billing.
 const PROBE_TIME_LIMIT_SECONDS = 120;
 
@@ -46,9 +45,6 @@ export async function runSelfLoopProbe(
   const baseUrl = input.publicBaseUrl.replace(/\/+$/, "");
   if (!baseUrl.startsWith("https://")) {
     throw new Error("PROBE_BASE_URL_NOT_HTTPS");
-  }
-  if (input.clientIdentity !== undefined && !CLIENT_IDENTITY.test(input.clientIdentity)) {
-    throw new Error("PROBE_CLIENT_IDENTITY_INVALID");
   }
   if (engine.isKillSwitchActive()) {
     throw new Error("KILL_SWITCH_ACTIVE");

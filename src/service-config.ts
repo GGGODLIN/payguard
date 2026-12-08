@@ -8,13 +8,12 @@ export interface PayGuardServiceConfig {
 }
 
 const REQUIRED_ENV = [
+  "PORT",
   "TWILIO_AUTH_TOKEN",
   "PAYGUARD_PUBLIC_BASE_URL",
   "PAYGUARD_DB_PATH",
   "PAYGUARD_PIN_HMAC_KEY",
 ] as const;
-
-const DEFAULT_PORT = 3420;
 
 export function loadServiceConfig(env: Record<string, string | undefined>): PayGuardServiceConfig {
   const missing = REQUIRED_ENV.filter((name) => !env[name]?.trim());
@@ -34,8 +33,7 @@ export function loadServiceConfig(env: Record<string, string | undefined>): PayG
     throw new Error("PAYGUARD_PUBLIC_BASE_URL must be an https:// origin");
   }
 
-  const rawPort = env.PORT?.trim();
-  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
+  const port = Number(env.PORT?.trim());
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("PORT must be an integer between 1 and 65535");
   }
