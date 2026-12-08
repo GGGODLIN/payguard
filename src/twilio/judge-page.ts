@@ -161,7 +161,11 @@ export const JUDGE_BENCH_JS = String.raw`(() => {
       empty.textContent = "No receipts yet.";
       rows.push(empty);
     }
+    // Receipts are oldest-first in a scroll box, so new verdicts landed below the fold.
+    // Follow the newest row unless the judge has scrolled up to read older ones.
+    const followNewest = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 24;
     timeline.replaceChildren(...rows);
+    if (followNewest) timeline.scrollTop = timeline.scrollHeight;
   }
 
   function render() {
