@@ -6,6 +6,8 @@ Voice cloning and business-email compromise beat caller ID and voice recognition
 
 **Live judge bench:** [payguard.gggodlin.com](https://payguard.gggodlin.com). It runs in `LIVE` mode on real Twilio. The callback rings your own browser, so you need one browser with a microphone and no phone.
 
+**Demo video (under 3 minutes):** [youtu.be/B4olK5_mYns](https://youtu.be/B4olK5_mYns).
+
 ## Try it in two minutes
 
 1. Open [payguard.gggodlin.com](https://payguard.gggodlin.com) and allow the microphone. The page creates a private session with two synthetic accounts-payable cases and shows the synthetic vendor PIN.

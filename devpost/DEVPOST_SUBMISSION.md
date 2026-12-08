@@ -57,6 +57,7 @@ Twilio ConversationRelay, Twilio Voice JavaScript SDK, Twilio REST API, TypeScri
 ## Links
 
 - Live judge bench: https://payguard.gggodlin.com
+- Demo video: https://youtu.be/B4olK5_mYns
 - Source code (MIT): https://github.com/GGGODLIN/payguard
 
 ## Gallery
