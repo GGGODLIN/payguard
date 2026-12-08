@@ -1,0 +1,6 @@
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared-payguard/credentials.json
+ingress:
+  - hostname: payguard.gggodlin.com
+    service: http://127.0.0.1:3420
+  - service: http_status:404

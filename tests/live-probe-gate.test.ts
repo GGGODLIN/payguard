@@ -1,0 +1,300 @@
+import { afterEach, describe, expect, test } from "vitest";
+import twilio from "twilio";
+import WebSocket from "ws";
+import { createPayGuardEngine } from "../src/core/engine.js";
+import type { CreateCaseInput } from "../src/core/types.js";
+import { runSelfLoopProbe, type ProbeCallRequest } from "../src/ops/live-probe.js";
+import { loadServiceConfig } from "../src/service-config.js";
+import { createPayGuardServer, type LlmAdapter } from "../src/twilio/server.js";
+
+const SYNTHETIC_AUTH_TOKEN = "sk-synthetic-twilio-auth-token-only";
+const SYNTHETIC_HMAC_KEY = "synthetic-pin-hmac-key-test-only-0001";
+const OWN_NUMBER = "+14155550123";
+const PUBLIC_BASE = "https://payguard.example.test";
+
+const BOUND_CASE: CreateCaseInput = {
+  id: "case-bound-01",
+  sessionId: "sess-bound",
+  vendorName: "Northstar Freight LLC",
+  invoiceId: "INV-2026-8841",
+  amountUsd: "$48,500.00",
+  oldBankLast4: "1104",
+  newBankLast4: "9927",
+  requesterName: "Alex Rivera",
+  verificationPin: "4829",
+  callbackTarget: "client:sess-bound",
+};
+
+describe("Ticket 01 — live probe gate: service entry, health, WS signature scheme, self-loop probe", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startServer() {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    const llm: LlmAdapter = { answer: async () => "ok" };
+    const app = createPayGuardServer({
+      engine,
+      twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
+      publicBaseUrl: "http://127.0.0.1",
+      llmAdapter: llm,
+    });
+    const baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
+    cleanups.push(async () => {
+      await app.close();
+      engine.close();
+    });
+    return { app, engine, baseUrl };
+  }
+
+  test("GET /healthz answers without a Twilio signature and reflects the kill switch", async () => {
+    const { app, engine } = await startServer();
+
+    const before = await app.inject({ method: "GET", url: "/healthz" });
+    expect(before.statusCode).toBe(200);
+    expect(before.json()).toEqual({
+      ok: true,
+      service: "payguard-callback-engine",
+      signatureValidation: "ENFORCED",
+      killSwitchActive: false,
+    });
+
+    engine.activateKillSwitch("ticket-01-test");
+    const after = await app.inject({ method: "GET", url: "/healthz" });
+    expect(after.statusCode).toBe(200);
+    expect(after.json()).toEqual({
+      ok: true,
+      service: "payguard-callback-engine",
+      signatureValidation: "ENFORCED",
+      killSwitchActive: true,
+    });
+  });
+
+  test("loadServiceConfig builds the production config from env and rejects missing or non-https settings without echoing the token", () => {
+    const env = {
+      TWILIO_AUTH_TOKEN: SYNTHETIC_AUTH_TOKEN,
+      PAYGUARD_PUBLIC_BASE_URL: `${PUBLIC_BASE}/`,
+      PAYGUARD_DB_PATH: "/var/lib/payguard/payguard.sqlite",
+      PAYGUARD_PIN_HMAC_KEY: SYNTHETIC_HMAC_KEY,
+    };
+
+    expect(loadServiceConfig(env)).toEqual({
+      host: "127.0.0.1",
+      port: 3420,
+      publicBaseUrl: PUBLIC_BASE,
+      twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
+      dbPath: "/var/lib/payguard/payguard.sqlite",
+      pinHmacKey: SYNTHETIC_HMAC_KEY,
+    });
+    expect(loadServiceConfig({ ...env, HOST: "0.0.0.0", PORT: "4100" })).toEqual(
+      expect.objectContaining({ host: "0.0.0.0", port: 4100 }),
+    );
+
+    expect(() => loadServiceConfig({ PAYGUARD_PUBLIC_BASE_URL: PUBLIC_BASE })).toThrow(
+      "Missing required env: TWILIO_AUTH_TOKEN, PAYGUARD_DB_PATH, PAYGUARD_PIN_HMAC_KEY",
+    );
+    expect(() => loadServiceConfig({ ...env, PORT: "not-a-port" })).toThrow(
+      "PORT must be an integer between 1 and 65535",
+    );
+
+    let httpMessage = "";
+    try {
+      loadServiceConfig({ ...env, PAYGUARD_PUBLIC_BASE_URL: "http://payguard.example.test" });
+    } catch (err) {
+      httpMessage = err instanceof Error ? err.message : String(err);
+    }
+    expect(httpMessage).toBe("PAYGUARD_PUBLIC_BASE_URL must be an https:// origin");
+    expect(httpMessage.includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
+  });
+
+  test("WS upgrade accepts a signature over the ws(s):// URL, records which scheme matched, and binds setup with a BOUND receipt while HTTP webhooks stay http(s)-only", async () => {
+    const { app, engine, baseUrl } = await startServer();
+    engine.createCase(BOUND_CASE);
+    const intent = engine.initiateOutbound("case-bound-01");
+    engine.confirmOutboundDialed("case-bound-01", intent.attemptVersion!, "CA_BOUND_0001");
+
+    const wsPath = `/ws?caseId=case-bound-01&attemptVersion=${intent.attemptVersion}`;
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
+      headers: {
+        "x-twilio-signature": twilio.getExpectedTwilioSignature(
+          SYNTHETIC_AUTH_TOKEN,
+          `ws://127.0.0.1${wsPath}`,
+          {},
+        ),
+      },
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => received.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      await new Promise<void>((resolve) => {
+        ws.once("close", () => resolve());
+        ws.close();
+      });
+    });
+
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_BOUND_0001" }));
+    const start = Date.now();
+    while (received.length < 2 && Date.now() - start < 2000) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(received[0]).toEqual(expect.objectContaining({ type: "text", interruptible: false }));
+
+    const receipts = engine.listReceipts({ caseId: "case-bound-01" });
+    expect(receipts).toContainEqual(
+      expect.objectContaining({
+        category: "SIGNATURE_CHECK",
+        stage: "ws_upgrade",
+        verdict: "VALID",
+        details: expect.objectContaining({ path: "/ws", signedUrlScheme: "ws" }),
+      }),
+    );
+    expect(receipts).toContainEqual(
+      expect.objectContaining({
+        category: "WS_LIFECYCLE",
+        stage: "setup",
+        verdict: "BOUND",
+        callSid: "CA_BOUND_0001",
+        attemptVersion: intent.attemptVersion,
+      }),
+    );
+
+    const inboundParams = { CallSid: "CA_WS_SCHEME_HTTP", From: "+14155550101" };
+    const wsSignedHttp = await app.inject({
+      method: "POST",
+      url: "/twiml/inbound",
+      payload: inboundParams,
+      headers: {
+        "x-twilio-signature": twilio.getExpectedTwilioSignature(
+          SYNTHETIC_AUTH_TOKEN,
+          "ws://127.0.0.1/twiml/inbound",
+          inboundParams,
+        ),
+      },
+    });
+    expect(wsSignedHttp.statusCode).toBe(403);
+
+    const httpSigned = await app.inject({
+      method: "POST",
+      url: "/twiml/inbound",
+      payload: inboundParams,
+      headers: {
+        "x-twilio-signature": twilio.getExpectedTwilioSignature(
+          SYNTHETIC_AUTH_TOKEN,
+          "http://127.0.0.1/twiml/inbound",
+          inboundParams,
+        ),
+      },
+    });
+    expect(httpSigned.statusCode).toBe(200);
+  });
+
+  test("runSelfLoopProbe dials only the account's own US number into the signed outbound TwiML and records the CallSid", async () => {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    cleanups.push(async () => engine.close());
+    const requests: ProbeCallRequest[] = [];
+    const calls = {
+      createCall: async (req: ProbeCallRequest) => {
+        requests.push(req);
+        return { callSid: "CA_PROBE_0001" };
+      },
+    };
+
+    const result = await runSelfLoopProbe({
+      engine,
+      calls,
+      ownNumber: OWN_NUMBER,
+      publicBaseUrl: PUBLIC_BASE,
+      caseId: "probe-happy-01",
+    });
+
+    expect(result).toEqual({ caseId: "probe-happy-01", attemptVersion: 1, callSid: "CA_PROBE_0001" });
+    expect(requests).toEqual([
+      {
+        to: OWN_NUMBER,
+        from: OWN_NUMBER,
+        url: `${PUBLIC_BASE}/twiml/outbound?caseId=probe-happy-01&attemptVersion=1`,
+        statusCallback: `${PUBLIC_BASE}/twiml/status?caseId=probe-happy-01&attemptVersion=1`,
+        timeLimit: 120,
+      },
+    ]);
+    expect(engine.getCase("probe-happy-01")).toEqual(
+      expect.objectContaining({
+        id: "probe-happy-01",
+        state: "CALLBACK_IN_PROGRESS",
+        outboundStatus: "DIALING",
+        activeCallSid: "CA_PROBE_0001",
+        currentAttemptVersion: 1,
+        vendorName: "PayGuard Live Probe Vendor",
+      }),
+    );
+  });
+
+  test("runSelfLoopProbe refuses non-US numbers and an active kill switch before dialing, and freezes the case when Twilio rejects the call", async () => {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    cleanups.push(async () => engine.close());
+    const requests: ProbeCallRequest[] = [];
+    const calls = {
+      createCall: async (req: ProbeCallRequest) => {
+        requests.push(req);
+        return { callSid: "CA_SHOULD_NOT_HAPPEN" };
+      },
+    };
+
+    await expect(
+      runSelfLoopProbe({
+        engine,
+        calls,
+        ownNumber: "+886912345678",
+        publicBaseUrl: PUBLIC_BASE,
+        caseId: "probe-intl-01",
+      }),
+    ).rejects.toThrow("PROBE_TARGET_NOT_US");
+    expect(requests).toEqual([]);
+    expect(engine.getCase("probe-intl-01")).toBeNull();
+
+    const failing = {
+      createCall: async (_req: ProbeCallRequest): Promise<{ callSid: string }> => {
+        throw new Error(`Twilio 21210 rejected request using ${SYNTHETIC_AUTH_TOKEN}`);
+      },
+    };
+    let failMessage = "";
+    try {
+      await runSelfLoopProbe({
+        engine,
+        calls: failing,
+        ownNumber: OWN_NUMBER,
+        publicBaseUrl: PUBLIC_BASE,
+        caseId: "probe-fail-01",
+        secretsToRedact: [SYNTHETIC_AUTH_TOKEN],
+      });
+    } catch (err) {
+      failMessage = err instanceof Error ? err.message : String(err);
+    }
+    expect(failMessage).toBe("PROBE_DIAL_FAILED: Twilio 21210 rejected request using [REDACTED]");
+    expect(engine.getCase("probe-fail-01")).toEqual(
+      expect.objectContaining({ id: "probe-fail-01", state: "FROZEN" }),
+    );
+
+    engine.activateKillSwitch("ticket-01-test");
+    await expect(
+      runSelfLoopProbe({
+        engine,
+        calls,
+        ownNumber: OWN_NUMBER,
+        publicBaseUrl: PUBLIC_BASE,
+        caseId: "probe-killed-01",
+      }),
+    ).rejects.toThrow("KILL_SWITCH_ACTIVE");
+    expect(requests).toEqual([]);
+  });
+});

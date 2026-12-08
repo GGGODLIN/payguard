@@ -144,6 +144,7 @@ async function raceWithDeadline(
 export function createPayGuardServer(options: PayGuardServerOptions): FastifyInstance {
   const { engine, twilioAuthToken, llmAdapter } = options;
   const baseUrl = options.publicBaseUrl.replace(/\/$/, "");
+  const wsBaseUrl = baseUrl.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
   const llmTimeoutMs = options.llmTimeoutMs ?? 800;
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
 
@@ -170,15 +171,23 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   ): boolean {
     const headerSig = request.headers["x-twilio-signature"];
     const sig = typeof headerSig === "string" ? headerSig : "";
-    const fullUrl = `${baseUrl}${request.url}`;
     const query = (request.query ?? {}) as Record<string, string | undefined>;
     const caseId = query.caseId ?? null;
     const parsedVersion = query.attemptVersion ? Number.parseInt(query.attemptVersion, 10) : null;
     const attemptVersion = Number.isInteger(parsedVersion) ? parsedVersion : null;
     const callSid = params.CallSid ?? null;
 
-    const valid =
-      sig.length > 0 && twilio.validateRequest(twilioAuthToken, sig, fullUrl, params);
+    // Twilio's docs only say "the request URL" for the WebSocket handshake, so the upgrade
+    // accepts the wss:// form of the TwiML url as well as its https:// equivalent.
+    const candidateUrls = [`${baseUrl}${request.url}`];
+    if (stage === "ws_upgrade") {
+      candidateUrls.push(`${wsBaseUrl}${request.url}`);
+    }
+    const matchedUrl =
+      sig.length > 0
+        ? candidateUrls.find((url) => twilio.validateRequest(twilioAuthToken, sig, url, params))
+        : undefined;
+    const valid = matchedUrl !== undefined;
 
     engine.recordDiagnosticReceipt({
       caseId,
@@ -187,7 +196,10 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       category: "SIGNATURE_CHECK",
       stage,
       verdict: valid ? "VALID" : "REJECTED",
-      details: { path: request.url.split("?")[0] ?? request.url },
+      details: {
+        path: request.url.split("?")[0] ?? request.url,
+        signedUrlScheme: matchedUrl ? new URL(matchedUrl).protocol.replace(":", "") : null,
+      },
     });
 
     if (!valid) {
@@ -196,6 +208,15 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     }
     return true;
   }
+
+  app.get("/healthz", async (_request, reply) => {
+    return reply.code(200).send({
+      ok: true,
+      service: "payguard-callback-engine",
+      signatureValidation: "ENFORCED",
+      killSwitchActive: engine.isKillSwitchActive(),
+    });
+  });
 
   app.post("/twiml/inbound", async (request, reply) => {
     const params = normalizeStringParams(request.body);
@@ -249,8 +270,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       newBankLast4: record.newBankLast4,
       requesterName: record.requesterName,
     };
-    const wsProtocolBase = baseUrl.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
-    const wsUrl = `${wsProtocolBase}/ws?caseId=${encodeURIComponent(caseId)}&attemptVersion=${attemptVersion}`;
+    const wsUrl = `${wsBaseUrl}/ws?caseId=${encodeURIComponent(caseId)}&attemptVersion=${attemptVersion}`;
     const hints = buildDynamicHints(facts);
 
     const xml = [
@@ -491,6 +511,15 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
               }
 
               boundCallSid = incomingSid;
+              engine.recordDiagnosticReceipt({
+                caseId,
+                callSid: incomingSid,
+                attemptVersion,
+                category: "WS_LIFECYCLE",
+                stage: "setup",
+                verdict: "BOUND",
+                details: {},
+              });
               armConsentTimer(incomingSid);
               sendRelayText(
                 socket,

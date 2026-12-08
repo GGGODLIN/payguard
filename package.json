@@ -7,7 +7,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "diag": "tsx src/cli/diag.ts",
-    "teardown": "tsx src/cli/teardown.ts"
+    "teardown": "tsx src/cli/teardown.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/server-main.js",
+    "probe": "tsx src/cli/live-probe.ts"
   },
   "dependencies": {
     "@fastify/formbody": "^8.0.2",
