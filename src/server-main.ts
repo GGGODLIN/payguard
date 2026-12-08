@@ -1,14 +1,16 @@
 import { createPayGuardEngine } from "./core/engine.js";
+import { createGroqLlmAdapter } from "./llm/groq-adapter.js";
 import { loadServiceConfig } from "./service-config.js";
 import { createTwilioCallbackCreator, createTwilioCallHangup } from "./twilio/outbound.js";
 import { createPayGuardServer, type LlmAdapter } from "./twilio/server.js";
 
-// Keep Q&A on the scripted fallback until an LLM provider is configured.
+// Without a Groq key every Q&A turn takes the deterministic scripted fallback.
 const unconfiguredLlm: LlmAdapter = {
   answer: async () => {
     throw new Error("LLM_NOT_CONFIGURED");
   },
 };
+const DEFAULT_GROQ_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
 
 async function main(): Promise<void> {
   const config = loadServiceConfig(process.env);
@@ -17,11 +19,16 @@ async function main(): Promise<void> {
     engine.reconcileAfterRestart(caseId, () => null);
   }
   const splitEnv = (name: string) => process.env[name]?.split(",").map((value) => value.trim()).filter(Boolean);
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqModels = splitEnv("GROQ_MODELS");
+  const llmAdapter = groqKey
+    ? createGroqLlmAdapter({ apiKey: groqKey, models: groqModels?.length ? groqModels : DEFAULT_GROQ_MODELS })
+    : unconfiguredLlm;
   const app = createPayGuardServer({
     engine,
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
-    llmAdapter: unconfiguredLlm,
+    llmAdapter,
     hangupCall: config.voice ? createTwilioCallHangup(config.voice.accountSid, config.twilioAuthToken) : undefined,
     judgeBench: {
       live: config.voice && {
@@ -40,7 +47,7 @@ async function main(): Promise<void> {
       host: config.host,
       port: config.port,
       publicBaseUrl: config.publicBaseUrl,
-      llm: "UNCONFIGURED",
+      llm: groqKey ? "GROQ" : "UNCONFIGURED",
     }),
   );
 
