@@ -229,6 +229,7 @@ export function registerJudgeBench(
         tokenDigest: digest,
         maxCalls: MAX_CALLS,
         windowMs: WINDOW_MS,
+        reservedAtMs: now(),
         newCase: {
           ...SYNTHETIC_CASES[0]!,
           sessionId: "admin-pstn",

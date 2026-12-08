@@ -655,7 +655,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         if (pstn && pstnTarget) {
           const used = db.prepare("SELECT 1 FROM pstn_dispatches WHERE token_digest = ?").get(pstn.tokenDigest);
           if (used) return { ok: false, reason: "PSTN_TOKEN_USED", caseId };
-          const since = new Date(Date.parse(ts) - pstn.windowMs).toISOString();
+          const since = new Date(pstn.reservedAtMs - pstn.windowMs).toISOString();
           const { count } = db.prepare("SELECT COUNT(*) AS count FROM pstn_dispatches WHERE target = ? AND created_at > ?")
             .get(pstnTarget, since) as { count: number };
           if (count >= pstn.maxCalls) return { ok: false, reason: "PSTN_RATE_LIMIT", caseId };
@@ -691,7 +691,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
 
         if (pstn && pstnTarget) {
           db.prepare("INSERT INTO pstn_dispatches (token_digest, target, created_at) VALUES (?, ?, ?)")
-            .run(pstn.tokenDigest, pstnTarget, ts);
+            .run(pstn.tokenDigest, pstnTarget, new Date(pstn.reservedAtMs).toISOString());
         }
         insertReceipt({
           caseId,

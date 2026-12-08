@@ -34,7 +34,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  function server(missing?: string) {
+  function server(missing?: string, engineNow?: () => string) {
     let clock = Date.parse("2026-12-08T12:00:00Z");
     const env: Record<string, string | undefined> = {
       PORT: "3420",
@@ -49,7 +49,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
     };
     if (missing) delete env[missing];
     const config = loadServiceConfig(env);
-    const engine = createPayGuardEngine({ ...config, now: () => new Date(clock).toISOString() });
+    const engine = createPayGuardEngine({ ...config, now: engineNow ?? (() => new Date(clock).toISOString()) });
     const dialed: Array<ProbeCallRequest & { callSid: string }> = [];
     const calls = {
       createCall: async (request: ProbeCallRequest) => {
@@ -226,6 +226,27 @@ describe("Ticket 05 — judge bench public contracts", () => {
     expect((await pstn(ALLOWED, ADMIN_TOKENS[3]!)).statusCode).toBe(202);
     expect((await callback(session)).statusCode).toBe(202);
     expect(dialed.map(({ to }) => to)).toEqual([ALLOWED, ALLOWED, ALLOWED, ALLOWED, `client:${session.sessionId}`]);
+  });
+
+  test("expires the admin PSTN quota when only the judge bench clock advances", async () => {
+    const { app, dialed, status, advance } = server(undefined, () => "2026-12-09T12:00:00.000Z");
+    const pstn = (token: string) => app.inject({
+      method: "POST", url: "/api/admin/pstn", headers: bearer(token), payload: { to: ALLOWED },
+    });
+    for (const token of ADMIN_TOKENS.slice(0, 3)) {
+      expect((await pstn(token)).statusCode).toBe(202);
+      expect((await status(dialed.at(-1)!, "completed")).json()).toMatchObject({ applied: true, state: "FROZEN" });
+    }
+    const fourthToken = ADMIN_TOKENS[3]!;
+    const insideWindow = await pstn(fourthToken);
+    expect(insideWindow.statusCode).toBe(429);
+    expect(insideWindow.json()).toEqual({ error: "PSTN_RATE_LIMIT" });
+    expect(dialed.map(({ to }) => to)).toEqual([ALLOWED, ALLOWED, ALLOWED]);
+
+    advance(600_001);
+    const outsideWindow = await pstn(fourthToken);
+    expect(outsideWindow.statusCode, "same number is callable again after ten minutes").toBe(202);
+    expect(dialed.map(({ to }) => to)).toEqual([ALLOWED, ALLOWED, ALLOWED, ALLOWED]);
   });
 
   test("enforces two concurrent reservations globally and at most three callbacks per judge per ten minutes", async () => {

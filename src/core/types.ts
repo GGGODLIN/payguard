@@ -108,7 +108,13 @@ export interface InboundCallResult {
 
 export interface OutboundLimits {
   maxInProgress: number;
-  adminPstn?: { newCase: CreateCaseInput; tokenDigest: string; maxCalls: number; windowMs: number };
+  adminPstn?: {
+    newCase: CreateCaseInput;
+    tokenDigest: string;
+    maxCalls: number;
+    windowMs: number;
+    reservedAtMs: number;
+  };
 }
 
 export interface OutboundIntentResult {
