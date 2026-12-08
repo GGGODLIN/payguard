@@ -34,6 +34,8 @@ export interface PayGuardServerOptions {
   terminalHangupDelayMs?: number;
 }
 
+const REPLAY_DEDUPE_MS = 2_000;
+
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
   "no-answer",
   "busy",
@@ -368,6 +370,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         let activeLlmSeq = 0;
         let activeLlmController: AbortController | null = null;
         let pendingResumeAfterPrompt: string | null = null;
+        let lastReplay: { text: string; at: number } | null = null;
 
         function endTerminalCall(callSid: string | null): void {
           sendRelayEnd(socket, caseId);
@@ -716,6 +719,13 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                       .join(" ");
                 if (text.length > 0) {
                   pendingResumeAfterPrompt = text;
+                  // Twilio re-emits interrupt for each replayed frame while the caller keeps talking;
+                  // resending the same clause restarted TTS every ~170 ms on a live call (2026-12-08).
+                  const nowMs = Date.now();
+                  if (lastReplay && lastReplay.text === text && nowMs - lastReplay.at < REPLAY_DEDUPE_MS) {
+                    return;
+                  }
+                  lastReplay = { text, at: nowMs };
                   sendRelayText(socket, text, { interruptible: true });
                 }
               }

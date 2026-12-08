@@ -415,6 +415,32 @@ describe("Live finding 2026-12-08 — ConversationRelay end frame did not hang u
     );
   });
 
+  test("repeated interrupts while the caller keeps talking replay the interrupted clause once, not on every interrupt", async () => {
+    const hangups: string[] = [];
+    const { engine, baseUrl } = await startWithHangup(hangups);
+    engine.createCase({ ...BOUND_CASE, id: "case-interrupt-storm" });
+    const intent = engine.initiateOutbound("case-interrupt-storm");
+    engine.confirmOutboundDialed("case-interrupt-storm", intent.attemptVersion!, "CA_STORM");
+    const ws = await openRelay(baseUrl, "case-interrupt-storm", intent.attemptVersion!);
+    const frames: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => frames.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_STORM" }));
+    await settle(60);
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await settle(80);
+    const beforeStorm = frames.length;
+    for (let i = 0; i < 4; i += 1) {
+      ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "" }));
+      await settle(20);
+    }
+    await settle(80);
+
+    const replays = frames.slice(beforeStorm).filter((f) => f.type === "text");
+    expect(replays).toHaveLength(1);
+    expect(String(replays[0]?.token ?? "")).toContain("Northstar Freight LLC");
+  });
+
   test("pressing 9 during the greeting freezes the case and hangs the call up", async () => {
     const hangups: string[] = [];
     const { engine, baseUrl } = await startWithHangup(hangups);
