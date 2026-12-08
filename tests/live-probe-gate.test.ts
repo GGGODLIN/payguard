@@ -239,6 +239,54 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
     );
   });
 
+  test("runSelfLoopProbe can target a browser client identity from the own number, and rejects malformed identities before dialing", async () => {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    cleanups.push(async () => engine.close());
+    const requests: ProbeCallRequest[] = [];
+    const calls = {
+      createCall: async (req: ProbeCallRequest) => {
+        requests.push(req);
+        return { callSid: "CA_PROBE_CLIENT_01" };
+      },
+    };
+
+    const result = await runSelfLoopProbe({
+      engine,
+      calls,
+      ownNumber: OWN_NUMBER,
+      publicBaseUrl: PUBLIC_BASE,
+      caseId: "probe-client-01",
+      clientIdentity: "payguard-probe-7f3a",
+    });
+
+    expect(result).toEqual({ caseId: "probe-client-01", attemptVersion: 1, callSid: "CA_PROBE_CLIENT_01" });
+    expect(requests).toEqual([
+      {
+        to: "client:payguard-probe-7f3a",
+        from: OWN_NUMBER,
+        url: `${PUBLIC_BASE}/twiml/outbound?caseId=probe-client-01&attemptVersion=1`,
+        statusCallback: `${PUBLIC_BASE}/twiml/status?caseId=probe-client-01&attemptVersion=1`,
+        timeLimit: 120,
+      },
+    ]);
+    expect(engine.getCase("probe-client-01")).toEqual(
+      expect.objectContaining({ callbackTarget: "client:payguard-probe-7f3a", activeCallSid: "CA_PROBE_CLIENT_01" }),
+    );
+
+    await expect(
+      runSelfLoopProbe({
+        engine,
+        calls,
+        ownNumber: OWN_NUMBER,
+        publicBaseUrl: PUBLIC_BASE,
+        caseId: "probe-client-bad",
+        clientIdentity: "bad identity:+886",
+      }),
+    ).rejects.toThrow("PROBE_CLIENT_IDENTITY_INVALID");
+    expect(requests).toHaveLength(1);
+    expect(engine.getCase("probe-client-bad")).toBeNull();
+  });
+
   test("runSelfLoopProbe refuses non-US numbers and an active kill switch before dialing, and freezes the case when Twilio rejects the call", async () => {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     cleanups.push(async () => engine.close());

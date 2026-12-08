@@ -22,6 +22,7 @@ async function main(): Promise<void> {
       engine,
       ownNumber,
       publicBaseUrl,
+      clientIdentity: process.env.PAYGUARD_PROBE_CLIENT_IDENTITY,
       secretsToRedact: [authToken],
       calls: {
         createCall: async (req) => {

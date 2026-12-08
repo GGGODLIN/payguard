@@ -20,16 +20,21 @@ export interface SelfLoopProbeInput {
   ownNumber: string;
   publicBaseUrl: string;
   caseId?: string;
+  /** Dial `client:<identity>` (a Voice SDK browser) instead of the own number. */
+  clientIdentity?: string;
   secretsToRedact?: string[];
 }
 
 const US_E164 = /^\+1\d{10}$/;
+const CLIENT_IDENTITY = /^[A-Za-z0-9_-]{1,64}$/;
 // Caps a forgotten probe call at two minutes of ConversationRelay billing.
 const PROBE_TIME_LIMIT_SECONDS = 120;
 
 /**
- * Places one outbound callback from the account's own number to itself so a real call
- * exercises /twiml/inbound (Direction Lock leg) and /twiml/outbound -> /ws (ConversationRelay leg).
+ * Places one outbound callback from the account's own number so a real call exercises
+ * /twiml/outbound -> /ws (ConversationRelay leg). Dialing the own number also hits /twiml/inbound,
+ * but Twilio blocks +1 destinations for accounts outside the US/Canada without a Business profile
+ * (error 21216), so those accounts probe through a Voice SDK browser via `clientIdentity`.
  */
 export async function runSelfLoopProbe(
   input: SelfLoopProbeInput,
@@ -42,9 +47,14 @@ export async function runSelfLoopProbe(
   if (!baseUrl.startsWith("https://")) {
     throw new Error("PROBE_BASE_URL_NOT_HTTPS");
   }
+  if (input.clientIdentity !== undefined && !CLIENT_IDENTITY.test(input.clientIdentity)) {
+    throw new Error("PROBE_CLIENT_IDENTITY_INVALID");
+  }
   if (engine.isKillSwitchActive()) {
     throw new Error("KILL_SWITCH_ACTIVE");
   }
+  const target =
+    input.clientIdentity !== undefined ? `client:${input.clientIdentity}` : ownNumber;
 
   const caseId = input.caseId ?? `probe-${Date.now()}`;
   engine.createCase({
@@ -57,7 +67,7 @@ export async function runSelfLoopProbe(
     newBankLast4: "1111",
     requesterName: "PayGuard Ticket 01 Probe",
     verificationPin: String(randomInt(0, 10_000)).padStart(4, "0"),
-    callbackTarget: ownNumber,
+    callbackTarget: target,
   });
 
   const intent = engine.initiateOutbound(caseId);
@@ -71,7 +81,7 @@ export async function runSelfLoopProbe(
   try {
     const created = await engine.runWithOutboundDispatchGate(() =>
       calls.createCall({
-        to: ownNumber,
+        to: target,
         from: ownNumber,
         url: `${baseUrl}/twiml/outbound?${query}`,
         statusCallback: `${baseUrl}/twiml/status?${query}`,
