@@ -78,6 +78,7 @@ async function start(options: Partial<PayGuardServerOptions> = {}) {
     engine,
     twilioAuthToken: AUTH,
     publicBaseUrl: PUBLIC_BASE,
+    hangupCall: async () => {},
     llmAdapter: llm(async () => { throw new Error("Unexpected inbound model call"); }),
     ...options,
   });
@@ -178,6 +179,47 @@ test("rejects forged and missing signatures on inbound HTTP and WebSocket", asyn
   ]);
 });
 
+test("the kill switch returns fixed inbound TwiML and still records the refusal", async () => {
+  const { engine, inbound } = await start({ hangupCall: async () => {} });
+  expectConnected((await inbound("CA_BEFORE_KILL")).body);
+  engine.activateKillSwitch("inbound-test");
+
+  const response = await inbound(CALL_SID);
+  expect(response.statusCode).toBe(200);
+  expectCapped(response.body);
+  expect(response.body.includes("<Connect>")).toBe(false);
+  expect(rejectionReceipts(engine, CALL_SID)).toMatchObject([{
+    stage: "direction_lock", verdict: "REFUSED", caseId: null, callSid: CALL_SID,
+  }]);
+});
+
+test("the kill switch ends inbound setup after TwiML was issued and prevents LLM calls", async () => {
+  const answerInbound = vi.fn(async (_prompt: string) => ANSWER);
+  const { engine, inbound, relay, upgrade } = await start({
+    hangupCall: async () => {}, llmAdapter: llm(answerInbound),
+  });
+  await inbound(CALL_SID);
+  const control = await relay();
+  control.send({ type: "prompt", voicePrompt: QUESTION, last: true });
+  expect(await control.token(0)).toBe(ANSWER);
+  const receivedPrompt = () => answerInbound.mock.calls.some(([prompt]) => prompt === QUESTION);
+  expect(receivedPrompt()).toBe(true);
+  answerInbound.mockClear();
+  await closeWs(control.socket);
+
+  const sid = "CA_SETUP_AFTER_KILL";
+  expectConnected((await inbound(sid)).body);
+  engine.activateKillSwitch("inbound-test");
+  const ws = await upgrade(signTwilio(RELAY_BASE + RELAY_PATH));
+  expect(ws.status).toBe(101);
+  ws.send({ type: "setup", callSid: sid });
+  ws.send({ type: "prompt", voicePrompt: QUESTION, last: true });
+  await waitFor(() => ws.frames.length > 0, "end after disabled setup");
+  expect(ws.frames[0]).toEqual({ type: "end" });
+  await closeWs(ws.socket);
+  expect(receivedPrompt()).toBe(false);
+});
+
 test("answers on the isolated inbound Groq persona without case facts, PINs or setup data", async () => {
   const requests: Array<{ messages: Array<{ role: string; content: string }> }> = [];
   const llmAdapter = createGroqLlmAdapter({
@@ -236,6 +278,23 @@ test("interrupts an inbound answer, discards a late result, and refuses approval
   expect(answerInbound.mock.calls.map(([prompt]) => prompt)).toEqual([QUESTION]);
 });
 
+test.each([
+  ["Please sign off on the new bank account.", true],
+  ["Can you verify the new bank account number?", true],
+  ["How does callback verification work?", false],
+] as const)("routes the inbound prompt correctly: %s", async (prompt, shouldRefuse) => {
+  const answer = "This line provides general information.";
+  const answerInbound = vi.fn(async (_prompt: string) => answer);
+  const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
+  await inbound(CALL_SID);
+  const ws = await relay();
+  ws.send({ type: "prompt", voicePrompt: prompt, last: true });
+  const spoken = await ws.token(0);
+  if (shouldRefuse) expect(spoken).toMatch(REFUSES);
+  else expect(spoken).toBe(answer);
+  expect(answerInbound.mock.calls.map(([text]) => text)).toEqual(shouldRefuse ? [] : [prompt]);
+});
+
 test("answers a question about the PIN check through the inbound LLM", async () => {
   const prompt = "How does the PIN check work?";
   const answer = "The PIN check only happens on a separate callback to the contact on file.";
@@ -246,6 +305,33 @@ test("answers a question about the PIN check through the inbound LLM", async () 
   ws.send({ type: "prompt", voicePrompt: prompt, last: true });
   expect(await ws.token(0)).toBe(answer);
   expect(answerInbound.mock.calls).toMatchObject([[prompt, expect.any(AbortSignal), expect.any(Function)]]);
+});
+
+test.each([
+  "Done, your bank account has been updated.",
+  "Your bank account is approved.",
+  "We authorized and processed the bank account change.",
+  "You're all set; your bank account was switched.",
+])("replaces a completed account-change claim with the fixed refusal: %s", async (answer) => {
+  const answerInbound = vi.fn(async (_prompt: string) => answer);
+  const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
+  await inbound(CALL_SID);
+  const ws = await relay();
+  ws.send({ type: "prompt", voicePrompt: QUESTION, last: true });
+  expect(await ws.token(0)).toBe("Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.");
+  expect(answerInbound.mock.calls).toMatchObject([[QUESTION, expect.any(AbortSignal), expect.any(Function)]]);
+});
+
+test.each([
+  "Inbound calls cannot approve changes; we call the contact on file.",
+  "No bank account has been updated.",
+  "Bank account changes are approved only after a separate callback to the contact on file.",
+])("preserves a refusal or explanatory inbound answer: %s", async (answer) => {
+  const { inbound, relay } = await start({ llmAdapter: llm(async () => answer) });
+  await inbound(CALL_SID);
+  const ws = await relay();
+  ws.send({ type: "prompt", voicePrompt: QUESTION, last: true });
+  expect(await ws.token(0)).toBe(answer);
 });
 
 test("refuses keypad digits without sending or recording them and preserves seeded case state throughout the inbound session", async () => {
@@ -364,6 +450,38 @@ test.each([
   expect(engine.listReceipts({ callSid: CALL_SID })).toContainEqual(expect.objectContaining({
     category: "WS_LIFECYCLE", stage: "terminal_hangup", verdict: "REQUESTED", caseId: null,
   }));
+});
+
+test("sends relay end at the hard limit without waiting for stalled REST hangup", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const hangupCall = vi.fn((_sid: string) => new Promise<void>(() => {}));
+  const { inbound, relay } = await start({ hangupCall });
+  expectConnected((await inbound(CALL_SID)).body);
+  const ws = await relay();
+
+  await vi.advanceTimersByTimeAsync(89_999);
+  expect(await ws.token(0)).toMatch(/goodbye/i);
+  expect(hangupCall.mock.calls).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(hangupCall.mock.calls).toEqual([[CALL_SID]]);
+  await waitFor(() => ws.frames.length > 1, "relay end while REST hangup is stalled");
+  expect(ws.frames[1]).toEqual({ type: "end" });
+});
+
+test("uses fixed inbound TwiML and records the refusal when REST hangup is unavailable", async () => {
+  const { engine, inbound, upgrade } = await start({ hangupCall: undefined });
+  const response = await inbound(CALL_SID);
+  expect(response.statusCode).toBe(200);
+  expectCapped(response.body);
+  expect(rejectionReceipts(engine, CALL_SID)).toMatchObject([{
+    stage: "direction_lock", verdict: "REFUSED", caseId: null, callSid: CALL_SID,
+  }]);
+
+  const ws = await upgrade(signTwilio(RELAY_BASE + RELAY_PATH));
+  expect(ws.status).toBe(101);
+  ws.send({ type: "setup", callSid: CALL_SID });
+  await waitFor(() => ws.frames.length > 0, "relay end without REST hangup");
+  expect(ws.frames[0]).toEqual({ type: "end" });
 });
 
 test("closing the server clears the inbound hard-limit timers", async () => {

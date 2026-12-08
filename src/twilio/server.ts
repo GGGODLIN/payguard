@@ -52,7 +52,22 @@ const INBOUND_GOODBYE_LEAD_MS = 2_000;
 const INBOUND_WELCOME = "This is PayGuard. Inbound calls cannot approve changes. Ask how callback verification works, or try it in the PayGuard judge bench.";
 const INBOUND_REFUSAL = "Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.";
 const INBOUND_KEYPAD_REFUSAL = "We do not accept keypad input or codes on this line.";
-const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update)\b[^.!?]{0,80}\b(?:accounts?|bank|routing|payment details|change)\b/i;
+const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update|sign[ -]+off|verify|validate|accept|process|register|set[ -]+up|add)\b[^.!?\n]{0,80}\b(?:accounts?|bank|routing|payment details|payment instructions|change)\b/i;
+const INBOUND_RESULT_WORDS = "approved|authori[sz]ed|updated|changed|confirmed|switched|processed";
+const INBOUND_ACCOUNT_RESULT = new RegExp(
+  String.raw`(?:^\s*|\b(?:i|we|payguard|has|have|had|was|were)\s+(?:(?:just|already|now|been)\s+)*)(?:${INBOUND_RESULT_WORDS})\b` +
+  String.raw`|\b(?:your|our|the|this|that)\s+(?:\w+[ -]+){0,4}(?:accounts?|changes?|routing number|payment details)\s+(?:(?:is|are)\s+(?:(?:already|now)\s+)?)?(?:${INBOUND_RESULT_WORDS})\b` +
+  String.raw`|\b(?:done|all set)\b`,
+  "i",
+);
+
+function claimsInboundChangeCompleted(answer: string): boolean {
+  return answer.split(/[.!?\n]+/).some((sentence) =>
+    /\b(?:accounts?|bank|routing|payment details|changes?)\b/i.test(sentence) &&
+    !/\b(?:not|cannot|can['’]t|never|no|unable)\b/i.test(sentence) &&
+    INBOUND_ACCOUNT_RESULT.test(sentence)
+  );
+}
 
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
   "no-answer",
@@ -279,7 +294,8 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     const at = now();
     inboundAdmissions = inboundAdmissions.filter((call) => at - call.at < INBOUND_DAILY_WINDOW_MS);
     const callerAdmissions = inboundAdmissions.filter((call) => call.from === from && at - call.at < INBOUND_CALLER_WINDOW_MS);
-    const admitted = inboundAdmissions.length < dailyInboundCap && callerAdmissions.length < 3;
+    const admitted = Boolean(options.hangupCall) && !engine.isKillSwitchActive() &&
+      inboundAdmissions.length < dailyInboundCap && callerAdmissions.length < 3;
     if (admitted) inboundAdmissions.push({ from, at });
 
     const xml = [
@@ -439,17 +455,20 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         }
 
         async function hangup(sid: string): Promise<void> {
-          if (!options.hangupCall) {
-            endRelay();
-            return;
-          }
           try {
-            const request = options.hangupCall(sid);
+            endRelay();
+          } catch {
+            record("WS_LIFECYCLE", "relay_end", "FAILED");
+          }
+
+          const hangupCall = options.hangupCall;
+          if (!hangupCall) return;
+          try {
+            const request = hangupCall(sid);
             record("WS_LIFECYCLE", "terminal_hangup", "REQUESTED");
             await request;
           } catch {
             record("WS_LIFECYCLE", "terminal_hangup", "FAILED");
-            endRelay();
           }
         }
 
@@ -478,6 +497,14 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 return;
               }
               callSid = incomingSid;
+              const blocked = engine.isKillSwitchActive() ? "KILL_SWITCH_ACTIVE"
+                : !options.hangupCall ? "HANGUP_UNAVAILABLE" : null;
+              if (blocked) {
+                ending = true;
+                record("WS_LIFECYCLE", "setup", blocked);
+                endRelay();
+                return;
+              }
               record("WS_LIFECYCLE", "setup", "BOUND");
               schedule(() => {
                 ending = true;
@@ -525,8 +552,9 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
 
             const elapsedMs = Date.now() - startedAt;
             if (outcome.status === "OK") {
-              record("LLM_TIMING", "answer", "OK", { elapsedMs, ttftMs: outcome.ttftMs });
-              sendRelayText(socket, outcome.answer, { interruptible: true });
+              const refused = claimsInboundChangeCompleted(outcome.answer);
+              record("LLM_TIMING", "answer", refused ? "APPROVAL_CLAIM_REFUSED" : "OK", { elapsedMs, ttftMs: outcome.ttftMs });
+              sendRelayText(socket, refused ? INBOUND_REFUSAL : outcome.answer, { interruptible: true });
             } else {
               const timeout = outcome.status === "TIMEOUT";
               record("LLM_TIMING", "answer", timeout ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK", {
