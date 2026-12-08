@@ -29,6 +29,9 @@ export interface PayGuardServerOptions {
   llmTimeoutMs?: number;
   consentTimeoutMs?: number;
   judgeBench?: JudgeBenchOptions;
+  /** Ends a live call via Twilio REST; the relay `end` frame alone left calls open on 2026-12-08. */
+  hangupCall?: (callSid: string) => Promise<void>;
+  terminalHangupDelayMs?: number;
 }
 
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
@@ -150,6 +153,8 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const wsBaseUrl = baseUrl.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
   const llmTimeoutMs = options.llmTimeoutMs ?? 800;
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
+  // Long enough for the goodbye sentence to play before the REST hangup lands.
+  const terminalHangupDelayMs = options.terminalHangupDelayMs ?? 8_000;
 
   const app = Fastify({ logger: false });
   app.register(formbody);
@@ -364,6 +369,41 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         let activeLlmController: AbortController | null = null;
         let pendingResumeAfterPrompt: string | null = null;
 
+        function endTerminalCall(callSid: string | null): void {
+          sendRelayEnd(socket, caseId);
+          const hangupCall = options.hangupCall;
+          if (!hangupCall || !callSid) return;
+          const timer = setTimeout(() => {
+            activeTimers.delete(timer);
+            if (serverClosing) return;
+            engine.recordDiagnosticReceipt({
+              caseId,
+              callSid,
+              attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+              category: "WS_LIFECYCLE",
+              stage: "terminal_hangup",
+              verdict: "REQUESTED",
+              details: {},
+            });
+            hangupCall(callSid).catch(() => {
+              try {
+                engine.recordDiagnosticReceipt({
+                  caseId,
+                  callSid,
+                  attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+                  category: "WS_LIFECYCLE",
+                  stage: "terminal_hangup",
+                  verdict: "FAILED",
+                  details: {},
+                });
+              } catch {
+                // Engine may already be closed during shutdown.
+              }
+            });
+          }, terminalHangupDelayMs);
+          activeTimers.add(timer);
+        }
+
         function clearConsentTimer(): void {
           if (consentTimer) {
             clearTimeout(consentTimer);
@@ -406,7 +446,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                     `${res.initiatorNotice ?? "Change NOT approved; contact vendor via original directory."} Goodbye.`,
                     { interruptible: false },
                   );
-                  sendRelayEnd(socket, caseId);
+                  endTerminalCall(callSid);
                 }
               }
             } catch {
@@ -619,7 +659,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                     `Verified. Bank-account change for case ${caseId} is approved. Goodbye.`,
                     { interruptible: false },
                   );
-                  sendRelayEnd(socket, caseId);
+                  endTerminalCall(boundCallSid);
                   break;
                 case "FROZEN_NOTICE":
                   sendRelayText(
@@ -627,7 +667,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                     `${res.initiatorNotice ?? "Change NOT approved; contact vendor via original directory."} Goodbye.`,
                     { interruptible: false },
                   );
-                  sendRelayEnd(socket, caseId);
+                  endTerminalCall(boundCallSid);
                   break;
                 case "CALLBACK_LATER_ACK":
                   sendRelayText(
@@ -635,7 +675,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                     "Understood. This change remains pending until a new callback is completed. Goodbye.",
                     { interruptible: false },
                   );
-                  sendRelayEnd(socket, caseId);
+                  endTerminalCall(boundCallSid);
                   break;
                 case "KEYPAD_REMINDER":
                   sendRelayText(

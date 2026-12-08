@@ -335,3 +335,99 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
     expect(requests).toEqual([]);
   });
 });
+
+describe("Live finding 2026-12-08 — ConversationRelay end frame did not hang up the call", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  async function startWithHangup(hangups: string[]) {
+    const engine = createPayGuardEngine({ dbPath: ":memory:" });
+    const app = createPayGuardServer({
+      engine,
+      twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
+      publicBaseUrl: "http://127.0.0.1",
+      llmAdapter: { answer: async () => "ok" },
+      hangupCall: async (callSid: string) => {
+        hangups.push(callSid);
+      },
+      terminalHangupDelayMs: 30,
+    });
+    const baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
+    cleanups.push(async () => {
+      await app.close();
+      engine.close();
+    });
+    return { engine, baseUrl };
+  }
+
+  async function openRelay(baseUrl: string, caseId: string, attemptVersion: number) {
+    const wsPath = `/ws?caseId=${caseId}&attemptVersion=${attemptVersion}`;
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
+      headers: {
+        "x-twilio-signature": twilio.getExpectedTwilioSignature(SYNTHETIC_AUTH_TOKEN, `ws://127.0.0.1${wsPath}`, {}),
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      await new Promise<void>((resolve) => {
+        ws.once("close", () => resolve());
+        ws.close();
+      });
+    });
+    return ws;
+  }
+
+  const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test("a bound call is hung up via REST after the case reaches APPROVED, and never before a terminal state", async () => {
+    const hangups: string[] = [];
+    const { engine, baseUrl } = await startWithHangup(hangups);
+    engine.createCase({ ...BOUND_CASE, id: "case-hangup-ok" });
+    const intent = engine.initiateOutbound("case-hangup-ok");
+    engine.confirmOutboundDialed("case-hangup-ok", intent.attemptVersion!, "CA_HANGUP_OK");
+    const ws = await openRelay(baseUrl, "case-hangup-ok", intent.attemptVersion!);
+
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_HANGUP_OK" }));
+    await settle(60);
+    for (const digit of ["1", "1", "4", "8", "2"]) {
+      ws.send(JSON.stringify({ type: "dtmf", digit }));
+      await settle(15);
+    }
+    await settle(80);
+    expect(hangups).toEqual([]);
+
+    ws.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+    await settle(150);
+    expect(engine.getCase("case-hangup-ok")?.state).toBe("APPROVED");
+    expect(hangups).toEqual(["CA_HANGUP_OK"]);
+    expect(engine.listReceipts({ caseId: "case-hangup-ok" })).toContainEqual(
+      expect.objectContaining({ category: "WS_LIFECYCLE", stage: "terminal_hangup", verdict: "REQUESTED", callSid: "CA_HANGUP_OK" }),
+    );
+  });
+
+  test("pressing 9 during the greeting freezes the case and hangs the call up", async () => {
+    const hangups: string[] = [];
+    const { engine, baseUrl } = await startWithHangup(hangups);
+    engine.createCase({ ...BOUND_CASE, id: "case-hangup-freeze" });
+    const intent = engine.initiateOutbound("case-hangup-freeze");
+    engine.confirmOutboundDialed("case-hangup-freeze", intent.attemptVersion!, "CA_HANGUP_FREEZE");
+    const ws = await openRelay(baseUrl, "case-hangup-freeze", intent.attemptVersion!);
+
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_HANGUP_FREEZE" }));
+    await settle(60);
+    ws.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+    await settle(150);
+    expect(engine.getCase("case-hangup-freeze")?.state).toBe("FROZEN");
+    expect(hangups).toEqual(["CA_HANGUP_FREEZE"]);
+  });
+});

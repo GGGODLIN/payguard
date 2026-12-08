@@ -42,6 +42,7 @@ export const JUDGE_BENCH_HTML = `<!doctype html>
     .pin-line, #inbound-verdict:not(:empty) { margin-top: .7rem; }
     #pin { letter-spacing: .16em; font-weight: 750; }
     #initiator-notice, #action-error:not(:empty) { margin-top: .8rem; border-left: 4px solid #a53825; padding: .6rem; color: #73261a; background: #fae7de; }
+    #initiator-notice[data-tone="approved"] { border-left-color: #2f6b3a; color: #1d4a27; background: #e2f0e1; }
     #timeline { list-style: none; margin: .8rem 0 0; padding-left: 0; max-height: 16rem; overflow-y: auto; }
     #timeline li { display: grid; grid-template-columns: 7rem 1fr; gap: .6rem; padding: .36rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
     time { font-size: .8rem; color: var(--quiet); }
@@ -182,6 +183,7 @@ export const JUDGE_BENCH_JS = String.raw`(() => {
       if (notice.textContent !== current.initiatorNotice) notice.textContent = current.initiatorNotice;
     } else text(notice, "");
     notice.hidden = !current?.initiatorNotice;
+    notice.dataset.tone = current?.state === "APPROVED" ? "approved" : "alert";
 
     const relayReady = receipts.some((event) => event.category === "WS_LIFECYCLE" &&
       event.verdict === "BOUND" && event.attemptVersion === current?.attemptVersion);

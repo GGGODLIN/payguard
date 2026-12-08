@@ -1,6 +1,6 @@
 import { createPayGuardEngine } from "./core/engine.js";
 import { loadServiceConfig } from "./service-config.js";
-import { createTwilioCallbackCreator } from "./twilio/outbound.js";
+import { createTwilioCallbackCreator, createTwilioCallHangup } from "./twilio/outbound.js";
 import { createPayGuardServer, type LlmAdapter } from "./twilio/server.js";
 
 // Keep Q&A on the scripted fallback until an LLM provider is configured.
@@ -22,6 +22,7 @@ async function main(): Promise<void> {
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
     llmAdapter: unconfiguredLlm,
+    hangupCall: config.voice ? createTwilioCallHangup(config.voice.accountSid, config.twilioAuthToken) : undefined,
     judgeBench: {
       live: config.voice && {
         ...config.voice,

@@ -25,6 +25,13 @@ export function createTwilioCallbackCreator(accountSid: string, authToken: strin
   };
 }
 
+export function createTwilioCallHangup(accountSid: string, authToken: string): (callSid: string) => Promise<void> {
+  const client = twilio(accountSid, authToken);
+  return async (callSid) => {
+    await client.calls(callSid).update({ status: "completed" });
+  };
+}
+
 export async function dispatchReservedCallback(input: {
   engine: PayGuardEngine;
   calls: CallbackCallCreator;
