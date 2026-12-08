@@ -327,6 +327,22 @@ test("ignores filler-only utterances and answers the next real question", async 
   expect(answerInbound.mock.calls).toMatchObject([[question, expect.any(AbortSignal), expect.any(Function)]]);
 });
 
+test("replays an answer cut off by a trailing filler instead of going silent", async () => {
+  const question = "So how does the verification work";
+  const answer = "PayGuard calls the contact on file and the vendor enters their own PIN on the keypad.";
+  const answerInbound = vi.fn(async (_prompt: string) => answer);
+  const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
+  await inbound(CALL_SID);
+  const ws = await relay();
+  ws.send({ type: "prompt", voicePrompt: question, last: true });
+  expect(await ws.token(0)).toBe(answer);
+  // The caller's trailing "then?" barged in on the answer and arrived as its own prompt.
+  ws.send({ type: "interrupt", utteranceUntilInterrupt: "PayGuard calls", durationUntilInterruptMs: 400 });
+  ws.send({ type: "prompt", voicePrompt: "then?", last: true });
+  expect(await ws.token(1)).toBe(answer);
+  expect(answerInbound).toHaveBeenCalledTimes(1);
+});
+
 test.each([
   "Done, your bank account has been updated.",
   "Your bank account is approved.",

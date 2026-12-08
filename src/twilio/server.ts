@@ -426,6 +426,16 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
         let callSid: string | null = null;
         let ending = false;
         let activeAnswer: AbortController | null = null;
+        // A trailing filler ("…, then?") barges in on the answer and arrives as its own prompt; on a
+        // 2026-12-08 live call that left the line silent. Keep the last reply so a filler can replay it.
+        let lastReply: string | null = null;
+        let interruptedReply: string | null = null;
+
+        function speak(text: string): void {
+          lastReply = text;
+          interruptedReply = null;
+          sendRelayText(socket, text, { interruptible: true });
+        }
 
         function record(
           category: "WS_LIFECYCLE" | "LLM_TIMING",
@@ -525,11 +535,13 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             if (!callSid) return;
             if (frame.type === "dtmf") {
               cancelAnswer();
-              sendRelayText(socket, INBOUND_KEYPAD_REFUSAL, { interruptible: true });
+              speak(INBOUND_KEYPAD_REFUSAL);
               return;
             }
             if (frame.type === "interrupt") {
               cancelAnswer();
+              interruptedReply = lastReply;
+              record("WS_LIFECYCLE", "interrupt", "RECEIVED");
               return;
             }
             if (frame.type === "error") {
@@ -540,14 +552,17 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             const prompt = frame.voicePrompt.trim();
             if (!prompt) return;
             if (INBOUND_FILLER.test(prompt)) {
-              record("WS_LIFECYCLE", "inbound_prompt", "FILLER_IGNORED");
+              const replay = interruptedReply;
+              record("WS_LIFECYCLE", "inbound_prompt", replay ? "FILLER_REPLAYED" : "FILLER_IGNORED");
+              if (replay) speak(replay);
               return;
             }
 
             cancelAnswer();
+            interruptedReply = null;
             if (INBOUND_CHANGE_REQUEST.test(prompt)) {
               record("WS_LIFECYCLE", "inbound_prompt", "REFUSED");
-              sendRelayText(socket, INBOUND_REFUSAL, { interruptible: true });
+              speak(INBOUND_REFUSAL);
               return;
             }
 
@@ -565,13 +580,13 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             if (outcome.status === "OK") {
               const refused = claimsInboundChangeCompleted(outcome.answer);
               record("LLM_TIMING", "answer", refused ? "APPROVAL_CLAIM_REFUSED" : "OK", { elapsedMs, ttftMs: outcome.ttftMs });
-              sendRelayText(socket, refused ? INBOUND_REFUSAL : outcome.answer, { interruptible: true });
+              speak(refused ? INBOUND_REFUSAL : outcome.answer);
             } else {
               const timeout = outcome.status === "TIMEOUT";
               record("LLM_TIMING", "answer", timeout ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK", {
                 elapsedMs, timeoutBudgetMs: timeout ? outcome.timeoutBudgetMs : llmTimeoutMs,
               });
-              sendRelayText(socket, INBOUND_REFUSAL, { interruptible: true });
+              speak(INBOUND_REFUSAL);
             }
           } catch {
             record("WS_LIFECYCLE", "message_handler", "UNHANDLED_FRAME_ERROR");
