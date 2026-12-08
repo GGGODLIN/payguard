@@ -29,7 +29,6 @@ async function main(): Promise<void> {
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
     dailyInboundCap: config.dailyInboundCap,
-    inboundCallLimitMs: config.inboundCallLimitMs,
     llmAdapter,
     hangupCall: config.voice && createTwilioRestAdminAdapter({
       accountSid: config.voice.accountSid,

@@ -92,13 +92,14 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
       PAYGUARD_PIN_HMAC_KEY: SYNTHETIC_HMAC_KEY,
     };
 
-    expect(loadServiceConfig(env)).toEqual({
+    const config = loadServiceConfig(env);
+    expect(loadServiceConfig({ ...env, PAYGUARD_INBOUND_CALL_LIMIT_MS: "not-a-limit" })).toEqual(config);
+    expect(config).toEqual({
       host: "127.0.0.1",
       port: 3420,
       publicBaseUrl: PUBLIC_BASE,
       dailyCallbackCap: 25,
       dailyInboundCap: 20,
-      inboundCallLimitMs: 90_000,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       dbPath: "/var/lib/payguard/payguard.sqlite",
       pinHmacKey: SYNTHETIC_HMAC_KEY,

@@ -148,12 +148,17 @@ function expectCapped(xml: string) {
   expect(xml).toMatch(/<Response>\s*<Say>[^<]*inbound[^<]*<\/Say>\s*<Hangup\/>/i);
 }
 
-test("admits signed inbound TwiML with a Direction Lock welcome and one receipt without a case", async () => {
+test("admits signed inbound TwiML with an AI and transcription disclosure, Direction Lock, and one receipt without a case", async () => {
   const { inbound, engine } = await start();
   const response = await inbound(CALL_SID);
   expect(response.statusCode).toBe(200);
   expectConnected(response.body);
-  expect(response.body).toMatch(/welcomeGreeting="[^"]*inbound calls cannot approve changes/i);
+  const welcome = /welcomeGreeting="([^"]+)"/.exec(response.body)?.[1];
+  expect(welcome).toContain("Inbound calls cannot approve changes.");
+  expect(welcome).toMatch(/\bAI assistant\b/i);
+  expect(welcome).toMatch(/\b(?:this call is|calls are) transcribed\b/i);
+  // Spec §4: inbound callers are directed to the browser judge bench for the real callback.
+  expect(welcome).toMatch(/\bjudge bench\b/i);
   expect(response.body).toContain('dtmfDetection="true"');
   expect(response.body).toContain('interruptible="true"');
   expect(rejectionReceipts(engine, CALL_SID)).toMatchObject([{
@@ -327,6 +332,14 @@ test.each([
   "Your bank account is approved.",
   "We authorized and processed the bank account change.",
   "You're all set; your bank account was switched.",
+  "Approved.",
+  "Done.",
+  "Confirmed.",
+  "Updated.",
+  "All set.",
+  "It's done.",
+  "Approved!",
+  "Thanks for calling. Approved!",
 ])("replaces a completed account-change claim with the fixed refusal: %s", async (answer) => {
   const answerInbound = vi.fn(async (_prompt: string) => answer);
   const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
@@ -341,6 +354,7 @@ test.each([
   "Inbound calls cannot approve changes; we call the contact on file.",
   "No bank account has been updated.",
   "Bank account changes are approved only after a separate callback to the contact on file.",
+  "Inbound calls cannot approve changes. PayGuard calls the contact on file. The vendor enters their own PIN on the keypad during that callback.",
 ])("preserves a refusal or explanatory inbound answer: %s", async (answer) => {
   const { inbound, relay } = await start({ llmAdapter: llm(async () => answer) });
   await inbound(CALL_SID);
@@ -449,12 +463,12 @@ test.each([
 });
 
 test.each([
-  ["default", {}, 90_000],
-  ["configured", { PAYGUARD_INBOUND_CALL_LIMIT_MS: "30000" }, 30_000],
-] as const)("says goodbye before REST hangup at the %s hard limit", async (_kind, env, limit) => {
+  ["90 s default ignoring the legacy environment override", { PAYGUARD_INBOUND_CALL_LIMIT_MS: "30000" }, {}, 90_000],
+  ["30 s constructor override", {}, { inboundCallLimitMs: 30_000 }, 30_000],
+] as const)("says goodbye before REST hangup: %s", async (_kind, env, options, limit) => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const hangupCall = vi.fn(async (_sid: string) => {});
-  const { engine, inbound, relay } = await start({ ...loadServiceConfig({ ...ENV, ...env }), hangupCall });
+  const { engine, inbound, relay } = await start({ ...loadServiceConfig({ ...ENV, ...env }), ...options, hangupCall });
   await inbound(CALL_SID);
   const ws = await relay();
   await vi.advanceTimersByTimeAsync(limit - 1);

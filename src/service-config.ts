@@ -15,7 +15,6 @@ export interface PayGuardServiceConfig {
   voice?: JudgeVoiceConfig;
   dailyCallbackCap: number;
   dailyInboundCap: number;
-  inboundCallLimitMs: number;
 }
 
 export const DEFAULT_DAILY_CALLBACK_CAP = 25;
@@ -77,19 +76,12 @@ export function loadServiceConfig(env: Record<string, string | undefined>): PayG
     throw new Error("PAYGUARD_DAILY_INBOUND_CAP must be a positive integer");
   }
 
-  const inboundCallLimitEnv = env.PAYGUARD_INBOUND_CALL_LIMIT_MS?.trim();
-  const inboundCallLimitMs = inboundCallLimitEnv ? Number(inboundCallLimitEnv) : DEFAULT_INBOUND_CALL_LIMIT_MS;
-  if (!Number.isInteger(inboundCallLimitMs) || inboundCallLimitMs < 1 || inboundCallLimitMs > 2_147_483_647) {
-    throw new Error("PAYGUARD_INBOUND_CALL_LIMIT_MS must be an integer between 1 and 2147483647");
-  }
-
   return {
     host: host.length > 0 ? host : "127.0.0.1",
     port,
     publicBaseUrl: parsedBase.origin,
     dailyCallbackCap,
     dailyInboundCap,
-    inboundCallLimitMs,
     twilioAuthToken,
     dbPath: (env.PAYGUARD_DB_PATH ?? "").trim(),
     pinHmacKey: (env.PAYGUARD_PIN_HMAC_KEY ?? "").trim(),

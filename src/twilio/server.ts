@@ -41,7 +41,6 @@ export interface PayGuardServerOptions {
   terminalHangupDelayMs?: number;
   dailyInboundCap?: number;
   inboundCallLimitMs?: number;
-  now?: () => number;
 }
 
 const REPLAY_DEDUPE_MS = 2_000;
@@ -49,7 +48,7 @@ const INBOUND_WS_PATH = "/ws/inbound";
 const INBOUND_CALLER_WINDOW_MS = 10 * 60_000;
 const INBOUND_DAILY_WINDOW_MS = 24 * 60 * 60_000;
 const INBOUND_GOODBYE_LEAD_MS = 2_000;
-const INBOUND_WELCOME = "This is PayGuard. Inbound calls cannot approve changes. Ask how callback verification works, or try it in the PayGuard judge bench.";
+const INBOUND_WELCOME = "This is PayGuard's AI assistant. This call is transcribed. Inbound calls cannot approve changes. Ask how callback verification works, or try it in the PayGuard judge bench.";
 const INBOUND_REFUSAL = "Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.";
 const INBOUND_KEYPAD_REFUSAL = "We do not accept keypad input or codes on this line.";
 const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update|sign[ -]+off|verify|validate|accept|process|register|set[ -]+up|add)\b[^.!?\n]{0,80}\b(?:accounts?|bank|routing|payment details|payment instructions|change)\b/i;
@@ -64,12 +63,18 @@ const INBOUND_ACCOUNT_RESULT = new RegExp(
   "i",
 );
 
+const INBOUND_BARE_RESULT = new RegExp(
+  String.raw`^\s*(?:it['’]s\s+)?(?:${INBOUND_RESULT_WORDS}|done|all set)\s*$`,
+  "i",
+);
+
 function claimsInboundChangeCompleted(answer: string): boolean {
-  return answer.split(/[.!?\n]+/).some((sentence) =>
-    /\b(?:accounts?|bank|routing|payment details|changes?)\b/i.test(sentence) &&
-    !/\b(?:not|cannot|can['’]t|never|no|unable)\b/i.test(sentence) &&
-    INBOUND_ACCOUNT_RESULT.test(sentence)
-  );
+  return answer.split(/[.!?\n]+/).some((sentence) => {
+    if (INBOUND_BARE_RESULT.test(sentence)) return true;
+    return /\b(?:accounts?|bank|routing|payment details|changes?)\b/i.test(sentence) &&
+      !/\b(?:not|cannot|can['’]t|never|no|unable)\b/i.test(sentence) &&
+      INBOUND_ACCOUNT_RESULT.test(sentence);
+  });
 }
 
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
@@ -203,7 +208,6 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
   // Long enough for the goodbye sentence to play before the REST hangup lands.
   const terminalHangupDelayMs = options.terminalHangupDelayMs ?? 8_000;
-  const now = options.now ?? Date.now;
   const dailyInboundCap = options.dailyInboundCap ?? DEFAULT_DAILY_INBOUND_CAP;
   const inboundCallLimitMs = options.inboundCallLimitMs ?? DEFAULT_INBOUND_CALL_LIMIT_MS;
   let inboundAdmissions: Array<{ from: string; at: number }> = [];
@@ -294,7 +298,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     const from = params.From ?? "unknown";
     const result = engine.recordInboundCall({ callSid, from });
 
-    const at = now();
+    const at = Date.now();
     inboundAdmissions = inboundAdmissions.filter((call) => at - call.at < INBOUND_DAILY_WINDOW_MS);
     const callerAdmissions = inboundAdmissions.filter((call) => call.from === from && at - call.at < INBOUND_CALLER_WINDOW_MS);
     const admitted = Boolean(options.hangupCall) && !engine.isKillSwitchActive() &&
