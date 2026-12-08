@@ -3,7 +3,8 @@ import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import twilio from "twilio";
 import type { WebSocket } from "ws";
-import type { ActiveFailureReason, CasePublicFacts, PayGuardEngine } from "../core/types.js";
+import type { ActiveFailureReason, CasePublicFacts, DiagnosticReceipt, PayGuardEngine } from "../core/types.js";
+import { DEFAULT_DAILY_INBOUND_CAP, DEFAULT_INBOUND_CALL_LIMIT_MS } from "../service-config.js";
 import {
   buildDeterministicFallback,
   buildDynamicHints,
@@ -15,6 +16,11 @@ import { registerJudgeBench, type JudgeBenchOptions } from "./judge-bench.js";
 export interface LlmAdapter {
   answer(
     facts: CasePublicFacts,
+    userPrompt: string,
+    signal: AbortSignal,
+    onFirstToken?: () => void,
+  ): Promise<string>;
+  answerInbound(
     userPrompt: string,
     signal: AbortSignal,
     onFirstToken?: () => void,
@@ -33,9 +39,21 @@ export interface PayGuardServerOptions {
   /** Ends a live call via Twilio REST; the relay `end` frame alone left calls open on 2026-12-08. */
   hangupCall?: (callSid: string) => Promise<void>;
   terminalHangupDelayMs?: number;
+  dailyInboundCap?: number;
+  inboundCallLimitMs?: number;
+  now?: () => number;
 }
 
 const REPLAY_DEDUPE_MS = 2_000;
+const INBOUND_WS_PATH = "/ws/inbound";
+const INBOUND_CALLER_WINDOW_MS = 10 * 60_000;
+const INBOUND_DAILY_WINDOW_MS = 24 * 60 * 60_000;
+const INBOUND_GOODBYE_LEAD_MS = 2_000;
+const INBOUND_WELCOME = "This is PayGuard. Inbound calls cannot approve changes. Ask how callback verification works, or try it in the PayGuard judge bench.";
+const INBOUND_REFUSAL = "Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.";
+const INBOUND_KEYPAD_REFUSAL = "We do not accept keypad input or codes on this line.";
+const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update)\b[^.!?]{0,80}\b(?:accounts?|bank|routing|payment details|change)\b/i;
+const INBOUND_CODE_TEXT = /\p{Nd}|\b(?:pins?|passcodes?|codes?|otp)\b|(?:\b(?:oh|zero|one|two|three|four|five|six|seven|eight|nine)\b[\s,-]*){3}/iu;
 
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
   "no-answer",
@@ -99,10 +117,22 @@ function sendRelayEnd(socket: WebSocket, handoffCaseId: string): void {
   );
 }
 
-async function raceWithDeadline(
+function raceWithDeadline(
   llmAdapter: LlmAdapter,
   facts: CasePublicFacts,
   prompt: string,
+  ttftTimeoutMs: number,
+  totalTimeoutMs: number,
+  controller: AbortController,
+) {
+  return answerWithDeadline(
+    (signal, onFirstToken) => llmAdapter.answer(facts, prompt, signal, onFirstToken),
+    ttftTimeoutMs, totalTimeoutMs, controller,
+  );
+}
+
+async function answerWithDeadline(
+  answer: (signal: AbortSignal, onFirstToken: () => void) => Promise<string>,
   ttftTimeoutMs: number,
   totalTimeoutMs: number,
   controller: AbortController,
@@ -131,7 +161,7 @@ async function raceWithDeadline(
     }
   };
   const llmPromise = Promise.resolve()
-    .then(() => llmAdapter.answer(facts, prompt, controller.signal, onFirstToken))
+    .then(() => answer(controller.signal, onFirstToken))
     .then((answer) => ({
       status: "OK" as const,
       answer,
@@ -156,6 +186,10 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
   // Long enough for the goodbye sentence to play before the REST hangup lands.
   const terminalHangupDelayMs = options.terminalHangupDelayMs ?? 8_000;
+  const now = options.now ?? Date.now;
+  const dailyInboundCap = options.dailyInboundCap ?? DEFAULT_DAILY_INBOUND_CAP;
+  const inboundCallLimitMs = options.inboundCallLimitMs ?? DEFAULT_INBOUND_CALL_LIMIT_MS;
+  let inboundAdmissions: Array<{ from: string; at: number }> = [];
 
   const app = Fastify({ logger: false });
   app.register(formbody);
@@ -183,6 +217,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     reply: FastifyReply,
     stage: "http_twiml" | "http_status" | "ws_upgrade",
     params: Record<string, string>,
+    caseScoped = true,
   ): boolean {
     const headerSig = request.headers["x-twilio-signature"];
     const sig = typeof headerSig === "string" ? headerSig : "";
@@ -204,9 +239,9 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     const valid = matchedUrl !== undefined;
 
     engine.recordDiagnosticReceipt({
-      caseId: !malformedQuery && typeof query.caseId === "string" ? query.caseId : null,
+      caseId: caseScoped && !malformedQuery && typeof query.caseId === "string" ? query.caseId : null,
       callSid: malformedQuery ? null : params.CallSid ?? null,
-      attemptVersion: !malformedQuery && Number.isInteger(parsedVersion) ? parsedVersion : null,
+      attemptVersion: caseScoped && !malformedQuery && Number.isInteger(parsedVersion) ? parsedVersion : null,
       category: "SIGNATURE_CHECK",
       stage,
       verdict: valid ? "VALID" : "REJECTED",
@@ -234,7 +269,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
 
   app.post("/twiml/inbound", async (request, reply) => {
     const params = normalizeStringParams(request.body);
-    if (!validateTwilioRequest(request, reply, "http_twiml", params)) {
+    if (!validateTwilioRequest(request, reply, "http_twiml", params, false)) {
       return reply;
     }
 
@@ -242,10 +277,20 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     const from = params.From ?? "unknown";
     const result = engine.recordInboundCall({ callSid, from });
 
+    const at = now();
+    inboundAdmissions = inboundAdmissions.filter((call) => at - call.at < INBOUND_DAILY_WINDOW_MS);
+    const callerAdmissions = inboundAdmissions.filter((call) => call.from === from && at - call.at < INBOUND_CALLER_WINDOW_MS);
+    const admitted = inboundAdmissions.length < dailyInboundCap && callerAdmissions.length < 3;
+    if (admitted) inboundAdmissions.push({ from, at });
+
     const xml = [
       '<?xml version="1.0" encoding="UTF-8"?>',
       "<Response>",
-      `  <Say>${escapeXml(result.message)}</Say>`,
+      ...(admitted ? [
+        "  <Connect>",
+        `    <ConversationRelay url="${escapeXml(wsBaseUrl + INBOUND_WS_PATH)}" welcomeGreeting="${escapeXml(INBOUND_WELCOME)}" dtmfDetection="true" reportInputDuringAgentSpeech="dtmf" interruptible="true" />`,
+        "  </Connect>",
+      ] : [`  <Say>${escapeXml(result.message)}</Say>`]),
       "  <Hangup/>",
       "</Response>",
     ].join("\n");
@@ -345,6 +390,170 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   });
 
   app.register(async function wsRoutes(instance) {
+    instance.get(
+      INBOUND_WS_PATH,
+      {
+        websocket: true,
+        preValidation: async (request, reply) => {
+          if (!validateTwilioRequest(request, reply, "ws_upgrade", {}, false)) {
+            return reply;
+          }
+        },
+      },
+      (socket) => {
+        let callSid: string | null = null;
+        let ending = false;
+        let activeAnswer: AbortController | null = null;
+
+        function record(
+          category: "WS_LIFECYCLE" | "LLM_TIMING",
+          stage: string,
+          verdict: string,
+          details: DiagnosticReceipt["details"] = {},
+        ): void {
+          if (serverClosing) return;
+          try {
+            engine.recordDiagnosticReceipt({
+              callSid, caseId: null, attemptVersion: null, category, stage, verdict,
+              details: { path: INBOUND_WS_PATH, ...details },
+            });
+          } catch {
+            // Diagnostics must not keep a call from hanging up if SQLite is unavailable.
+          }
+        }
+
+        function cancelAnswer(): void {
+          activeAnswer?.abort();
+          activeAnswer = null;
+        }
+
+        function schedule(run: () => void, delayMs: number): void {
+          const timer = setTimeout(() => {
+            activeTimers.delete(timer);
+            if (!serverClosing) run();
+          }, delayMs);
+          activeTimers.add(timer);
+        }
+
+        function endRelay(): void {
+          if (socket.readyState === 1) socket.send(JSON.stringify({ type: "end" }));
+        }
+
+        async function hangup(sid: string): Promise<void> {
+          if (!options.hangupCall) {
+            endRelay();
+            return;
+          }
+          try {
+            const request = options.hangupCall(sid);
+            record("WS_LIFECYCLE", "terminal_hangup", "REQUESTED");
+            await request;
+          } catch {
+            record("WS_LIFECYCLE", "terminal_hangup", "FAILED");
+            endRelay();
+          }
+        }
+
+        record("WS_LIFECYCLE", "upgrade_open", "CONNECTED");
+        socket.on("message", async (rawData) => {
+          if (serverClosing || ending) return;
+          try {
+            let frame: unknown;
+            try {
+              frame = JSON.parse(rawData.toString());
+            } catch {
+              record("WS_LIFECYCLE", "parse_frame", "MALFORMED_JSON");
+              return;
+            }
+            if (!isPlainObject(frame)) {
+              record("WS_LIFECYCLE", "parse_frame", "INVALID_FRAME_SHAPE");
+              return;
+            }
+
+            if (frame.type === "setup") {
+              if (callSid) return;
+              const incomingSid = typeof frame.callSid === "string" ? frame.callSid.trim() : "";
+              if (!incomingSid) {
+                record("WS_LIFECYCLE", "setup", "MISSING_CALL_SID");
+                endRelay();
+                return;
+              }
+              callSid = incomingSid;
+              record("WS_LIFECYCLE", "setup", "BOUND");
+              schedule(() => {
+                ending = true;
+                cancelAnswer();
+                sendRelayText(socket, "Time is up. Goodbye.", { interruptible: false });
+              }, Math.max(0, inboundCallLimitMs - INBOUND_GOODBYE_LEAD_MS));
+              schedule(() => void hangup(incomingSid), inboundCallLimitMs);
+              return;
+            }
+
+            if (!callSid) return;
+            if (frame.type === "dtmf") {
+              cancelAnswer();
+              sendRelayText(socket, INBOUND_KEYPAD_REFUSAL, { interruptible: true });
+              return;
+            }
+            if (frame.type === "interrupt") {
+              cancelAnswer();
+              return;
+            }
+            if (frame.type === "error") {
+              record("WS_LIFECYCLE", "relay_error", "REPORTED");
+              return;
+            }
+            if (frame.type !== "prompt" || frame.last === false || typeof frame.voicePrompt !== "string") return;
+            const prompt = frame.voicePrompt.trim();
+            if (!prompt) return;
+
+            cancelAnswer();
+            if (INBOUND_CODE_TEXT.test(prompt)) {
+              record("WS_LIFECYCLE", "inbound_prompt", "CODE_REFUSED");
+              sendRelayText(socket, INBOUND_KEYPAD_REFUSAL, { interruptible: true });
+              return;
+            }
+            if (INBOUND_CHANGE_REQUEST.test(prompt)) {
+              record("WS_LIFECYCLE", "inbound_prompt", "REFUSED");
+              sendRelayText(socket, INBOUND_REFUSAL, { interruptible: true });
+              return;
+            }
+
+            const controller = new AbortController();
+            activeAnswer = controller;
+            const startedAt = Date.now();
+            const outcome = await answerWithDeadline(
+              (signal, onFirstToken) => llmAdapter.answerInbound(prompt, signal, onFirstToken),
+              llmTimeoutMs, llmTotalTimeoutMs, controller,
+            );
+            if (activeAnswer !== controller || serverClosing || socket.readyState !== 1) return;
+            activeAnswer = null;
+
+            const elapsedMs = Date.now() - startedAt;
+            if (outcome.status === "OK") {
+              const codeText = INBOUND_CODE_TEXT.test(outcome.answer);
+              record("LLM_TIMING", "answer", codeText ? "CODE_REFUSED" : "OK", { elapsedMs, ttftMs: outcome.ttftMs });
+              sendRelayText(socket, codeText ? INBOUND_KEYPAD_REFUSAL : outcome.answer, { interruptible: true });
+            } else {
+              const timeout = outcome.status === "TIMEOUT";
+              record("LLM_TIMING", "answer", timeout ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK", {
+                elapsedMs, timeoutBudgetMs: timeout ? outcome.timeoutBudgetMs : llmTimeoutMs,
+              });
+              sendRelayText(socket, INBOUND_REFUSAL, { interruptible: true });
+            }
+          } catch {
+            record("WS_LIFECYCLE", "message_handler", "UNHANDLED_FRAME_ERROR");
+          }
+        });
+
+        socket.on("close", (code) => {
+          cancelAnswer();
+          // A dropped relay does not establish that the phone leg ended.
+          record("WS_LIFECYCLE", "close", String(code));
+        });
+      },
+    );
+
     instance.get(
       "/ws",
       {

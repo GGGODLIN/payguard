@@ -66,10 +66,11 @@ describe("Ticket 05 — judge bench public contracts", () => {
         return { callSid };
       },
     };
+    const llmNotConfigured = async () => { throw new Error("LLM_NOT_CONFIGURED"); };
     const settings = {
       ...config,
       engine,
-      llmAdapter: { answer: async () => { throw new Error("LLM_NOT_CONFIGURED"); } },
+      llmAdapter: { answer: llmNotConfigured, answerInbound: llmNotConfigured },
       judgeBench: {
         live: config.voice && { ...config.voice, calls },
         pstnAllowlist: [ALLOWED, INTERNATIONAL],

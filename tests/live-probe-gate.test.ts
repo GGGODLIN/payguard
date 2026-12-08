@@ -35,7 +35,7 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
 
   async function startServer() {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
-    const llm: LlmAdapter = { answer: async () => "ok" };
+    const llm: LlmAdapter = { answer: async () => "ok", answerInbound: async () => "ok" };
     const app = createPayGuardServer({
       engine,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
@@ -97,6 +97,8 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
       port: 3420,
       publicBaseUrl: PUBLIC_BASE,
       dailyCallbackCap: 25,
+      dailyInboundCap: 20,
+      inboundCallLimitMs: 90_000,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       dbPath: "/var/lib/payguard/payguard.sqlite",
       pinHmacKey: SYNTHETIC_HMAC_KEY,
@@ -225,7 +227,7 @@ describe("Live finding 2026-12-08 — ConversationRelay end frame did not hang u
       engine,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       publicBaseUrl: "http://127.0.0.1",
-      llmAdapter: { answer: async () => "ok" },
+      llmAdapter: { answer: async () => "ok", answerInbound: async () => "ok" },
       hangupCall: async (callSid: string) => {
         hangups.push(callSid);
       },

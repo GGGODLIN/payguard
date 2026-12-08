@@ -584,38 +584,22 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             row = insertCaseInternal(input.syntheticCase);
           }
         }
-        if (!row) {
-          row = insertCaseInternal({
-            vendorName: "Synthetic Vendor Inc.",
-            invoiceId: `INV-${input.callSid.slice(-6)}`,
-            amountUsd: "$48,500.00",
-            oldBankLast4: "1104",
-            newBankLast4: "9927",
-            requesterName: "Inbound Caller",
-            verificationPin: "4829",
-            callbackTarget: "client:unassigned",
-          });
-        }
-
+        const caseId = row?.id ?? null;
+        const state = row?.state ?? null;
         insertReceipt({
-          caseId: row.id,
+          caseId,
           callSid: input.callSid,
-          attemptVersion: row.current_attempt_version,
+          attemptVersion: row?.current_attempt_version ?? null,
           category: "INBOUND_REJECTED",
           stage: "direction_lock",
           verdict: "REFUSED",
           details: {
             fromRedacted: input.from.length > 4 ? `***${input.from.slice(-4)}` : "***",
-            caseState: row.state,
+            caseState: state,
           },
         });
 
-        return {
-          authorized: false,
-          caseId: row.id,
-          state: row.state,
-          message: DIRECTION_LOCK_MESSAGE,
-        };
+        return { authorized: false, caseId, state, message: DIRECTION_LOCK_MESSAGE };
       });
     },
 

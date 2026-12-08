@@ -89,7 +89,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
   }
 
   test("HTTP /twiml, /twiml/status, and WS /ws enforce identical X-Twilio-Signature validation, and signed statusCallback freezes no-answer/busy calls", async () => {
-    const llm: LlmAdapter = { answer: async () => "ok" };
+    const llm: LlmAdapter = { answer: async () => "ok", answerInbound: async () => "ok" };
     const { app, engine, baseUrl } = await startTestServer(llm);
 
     const badInbound = await app.inject({
@@ -171,7 +171,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
   });
 
   test("rejects duplicate Twilio HTTP query IDs with a 403 and a receipt without IDs", async () => {
-    const { app, engine } = await startTestServer({ answer: async () => "ok" });
+    const { app, engine } = await startTestServer({ answer: async () => "ok", answerInbound: async () => "ok" });
     const duplicateCase = "/twiml/outbound?caseId=a&caseId=b&attemptVersion=1";
     expect((await app.inject({ method: "POST", url: duplicateCase })).statusCode).toBe(403);
 
@@ -189,7 +189,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
   });
 
   test("rejects duplicate Twilio WS query IDs with a 403 and a receipt without IDs", async () => {
-    const { baseUrl, engine } = await startTestServer({ answer: async () => "ok" });
+    const { baseUrl, engine } = await startTestServer({ answer: async () => "ok", answerInbound: async () => "ok" });
     const path = "/ws?caseId=a&caseId=b&attemptVersion=1";
     const status = await new Promise<number>((resolve, reject) => {
       const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${path}`);
@@ -208,7 +208,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
   });
 
   test("WS rejects unbound DTMF and non-object JSON frames safely, enforces strict chunk boundary resume/replay frames, and triggers consent silence timeout", async () => {
-    const llm: LlmAdapter = { answer: async () => "ok" };
+    const llm: LlmAdapter = { answer: async () => "ok", answerInbound: async () => "ok" };
     const { app, engine, baseUrl } = await startTestServer(llm, { consentTimeoutMs: 120 });
 
     const intent = engine.initiateOutbound("case-cr-101");
@@ -314,6 +314,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
   test("aborts a stalled answer after its first token and plays the deterministic fallback", async () => {
     const events: string[] = [];
     const llm: LlmAdapter = {
+      answerInbound: async () => "ok",
       answer: (_facts, _prompt, signal, onFirstToken) => {
         signal.addEventListener("abort", () => events.push("aborted"), { once: true });
         onFirstToken?.();
@@ -357,6 +358,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     let mode: "streaming_fast_ttft" | "ignore_abort_slow" | "delayed_before_pin" | "error" = "streaming_fast_ttft";
 
     const llm: LlmAdapter = {
+      answerInbound: async () => "ok",
       answer: async (facts, userPrompt, _signal, onFirstToken) => {
         llmCalls.push({ prompt: userPrompt, factsJson: JSON.stringify(facts) });
         if (mode === "error") {

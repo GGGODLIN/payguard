@@ -104,8 +104,8 @@ export interface DiagnosticReceipt {
 
 export interface InboundCallResult {
   authorized: false;
-  caseId: string;
-  state: CaseState;
+  caseId: string | null;
+  state: CaseState | null;
   message: string;
 }
 

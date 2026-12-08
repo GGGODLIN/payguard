@@ -6,11 +6,10 @@ import { createTwilioCallbackCreator } from "./twilio/outbound.js";
 import { createPayGuardServer, type LlmAdapter } from "./twilio/server.js";
 
 // Without a Groq key every Q&A turn takes the deterministic scripted fallback.
-const unconfiguredLlm: LlmAdapter = {
-  answer: async () => {
-    throw new Error("LLM_NOT_CONFIGURED");
-  },
+const llmNotConfigured = async (): Promise<never> => {
+  throw new Error("LLM_NOT_CONFIGURED");
 };
+const unconfiguredLlm: LlmAdapter = { answer: llmNotConfigured, answerInbound: llmNotConfigured };
 const DEFAULT_GROQ_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
 
 async function main(): Promise<void> {
@@ -29,6 +28,8 @@ async function main(): Promise<void> {
     engine,
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
+    dailyInboundCap: config.dailyInboundCap,
+    inboundCallLimitMs: config.inboundCallLimitMs,
     llmAdapter,
     hangupCall: config.voice && createTwilioRestAdminAdapter({
       accountSid: config.voice.accountSid,
