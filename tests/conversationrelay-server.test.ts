@@ -287,12 +287,12 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
     expect(String(msgs[beforeFull]?.token ?? "")).toContain("Amount $48,500.00");
 
-    // Empty interrupt on chunk 1 -> replays chunk 1 frame
+    // Empty interrupt on chunk 1 -> stays on chunk 1; the identical chunk 1+2 frame just sent is not resent
     const beforeEmpty = msgs.length;
     ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "" }));
-    await waitForCount(msgs, beforeEmpty + 1);
+    await new Promise((r) => setTimeout(r, 60));
     expect(engine.getCase("case-cr-101")?.activeChunkId).toBe(1);
-    expect(String(msgs[beforeEmpty]?.token ?? "")).toContain("Amount $48,500.00");
+    expect(msgs.length).toBe(beforeEmpty);
 
     await closeWs(ws);
 
@@ -314,6 +314,39 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(engine.getCase("case-consent-timeout")?.state).toBe("FROZEN");
     expect(msgs2.some((m) => m.type === "end")).toBe(true);
     await closeWs(ws2);
+  });
+
+  test("an interrupt in the middle of a readout chunk replays that chunk and then the rest of the readout", async () => {
+    const llm: LlmAdapter = { answer: async () => "This is invoice INV-2026-8841.", answerInbound: async () => "ok" };
+    const { engine, baseUrl } = await startTestServer(llm);
+    engine.createCase({ ...SAMPLE_CASE, id: "case-mid-chunk" });
+    const intent = engine.initiateOutbound("case-mid-chunk");
+    const path = `/ws?caseId=case-mid-chunk&attemptVersion=${intent.attemptVersion}`;
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${path}`, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${path}`) },
+    });
+    const msgs = collectMessages(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+    ws.send(JSON.stringify({ type: "setup", callSid: "CA_MID_CHUNK_01" }));
+    await waitForCount(msgs, 2);
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await waitForCount(msgs, 3);
+
+    // A live caller cut in partway through the first chunk; only that chunk was replayed and the
+    // amount, accounts and keypad options were never read (live call 2026-12-08).
+    ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Verification details for Northstar" }));
+    await waitForCount(msgs, 4);
+    const beforePrompt = msgs.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Wait, which invoice is this?" }));
+    await waitForCount(msgs, beforePrompt + 2);
+    const resumed = String(msgs[beforePrompt + 1]?.token ?? "");
+    expect(resumed).toContain("Resuming verification details: Verification details for Northstar Freight LLC");
+    expect(resumed).toContain("Amount $48,500.00");
+    expect(resumed).toContain("Press 1 to enter your 4-digit verification PIN");
+    await closeWs(ws);
   });
 
   test("consent silence window starts once the spoken prompt has played and restarts when the prompt is replayed", async () => {

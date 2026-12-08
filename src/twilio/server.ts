@@ -969,12 +969,11 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 res.resumeChunkId !== undefined &&
                 record.activePhase === "ACTIVE_QA_AND_VERIFY"
               ) {
-                const text = res.replayedInterruptedChunk
-                  ? (chunks[res.resumeChunkId]?.text ?? "")
-                  : chunks
-                      .filter((c) => c.chunkId >= res.resumeChunkId!)
-                      .map((c) => c.text)
-                      .join(" ");
+                const resumeFrom = res.resumeChunkId;
+                const text = chunks
+                  .filter((c) => c.chunkId >= resumeFrom)
+                  .map((c) => c.text)
+                  .join(" ");
                 if (text.length > 0) {
                   pendingResumeAfterPrompt = text;
                   // Twilio re-emits interrupt for each replayed frame while the caller keeps talking;
