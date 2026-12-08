@@ -27,32 +27,36 @@ const reasoningEffort = (model: string) => (model.startsWith("openai/gpt-oss") ?
 
 async function streamAnswer(
   response: Response,
-  onFirstToken: (() => void) | undefined,
+  onFirstToken: () => void,
 ): Promise<string> {
   if (!response.body) throw new Error("LLM_EMPTY_BODY");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffered = "";
   let answer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffered += decoder.decode(value, { stream: true });
-    const lines = buffered.split("\n");
-    buffered = lines.pop() ?? "";
-    for (const line of lines) {
-      const data = line.trim();
-      if (!data.startsWith("data:")) continue;
-      const payload = data.slice(5).trim();
-      if (payload === "[DONE]") return answer;
-      const token = (JSON.parse(payload) as { choices?: Array<{ delta?: { content?: string } }> })
-        .choices?.[0]?.delta?.content;
-      if (!token) continue;
-      if (answer.length === 0) onFirstToken?.();
-      answer += token;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return answer;
+      buffered += decoder.decode(value, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop() ?? "";
+      for (const line of lines) {
+        const data = line.trim();
+        if (!data.startsWith("data:")) continue;
+        const payload = data.slice(5).trim();
+        if (payload === "[DONE]") return answer;
+        const token = (JSON.parse(payload) as { choices?: Array<{ delta?: { content?: string } }> })
+          .choices?.[0]?.delta?.content;
+        if (!token) continue;
+        if (answer.length === 0) onFirstToken();
+        answer += token;
+      }
     }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  return answer;
 }
 
 export function createGroqLlmAdapter(options: GroqAdapterOptions): LlmAdapter {
@@ -60,9 +64,9 @@ export function createGroqLlmAdapter(options: GroqAdapterOptions): LlmAdapter {
   return {
     answer: async (facts, userPrompt, signal, onFirstToken) => {
       for (const model of options.models) {
-        let response: Response;
+        let firstTokenSeen = false;
         try {
-          response = await fetchImpl(GROQ_CHAT_URL, {
+          const response = await fetchImpl(GROQ_CHAT_URL, {
             method: "POST",
             signal,
             headers: { authorization: `Bearer ${options.apiKey}`, "content-type": "application/json" },
@@ -78,13 +82,15 @@ export function createGroqLlmAdapter(options: GroqAdapterOptions): LlmAdapter {
               ],
             }),
           });
+          if (!response.ok) continue;
+          const answer = await streamAnswer(response, () => {
+            firstTokenSeen = true;
+            onFirstToken?.();
+          });
+          if (answer.length > 0) return answer;
         } catch (err) {
-          if (signal.aborted) throw err;
-          continue;
+          if (signal.aborted || firstTokenSeen) throw err;
         }
-        if (!response.ok) continue;
-        const answer = await streamAnswer(response, onFirstToken);
-        if (answer.length > 0) return answer;
       }
       throw new Error("LLM_UNAVAILABLE");
     },

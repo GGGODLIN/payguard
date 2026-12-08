@@ -13,8 +13,8 @@ Voice cloning and business-email compromise beat caller ID and voice recognition
 3. Listen to the greeting, then use the on-screen keypad:
    - `1` consents to voice assistance. You can now ask a question out loud, for example "which invoice is this?", and an LLM answers from the case facts only.
    - `1` again starts PIN entry. Speech is ignored from here on, and nothing you say reaches the LLM.
-   - Enter the PIN shown on the page and the case becomes **APPROVED**.
-   - A wrong PIN three times, or `9` at any point, makes the case **FROZEN**. The page then shows the initiator notice "Change NOT approved; contact vendor via original directory".
+   - In PIN entry, enter the PIN shown on the page to **APPROVE** the case. Press `*` to clear the digits or `#` to return to Q&A. Three wrong PINs **FREEZE** the case.
+   - During the greeting or Q&A, press `9` to **FREEZE** the case. A frozen case shows the initiator notice "Change NOT approved; contact vendor via original directory".
 4. Pick the second case and try the failure path. A frozen or approved case cannot be called back again.
 
 ## How it works
@@ -33,14 +33,14 @@ judge browser ──HTTPS──► Fastify app ──REST──► Twilio Calls 
 - **The keypad decides, not the LLM.** Consent (`1`), freeze (`9`), defer (`2`) and the 4-digit PIN are handled by the state machine. During PIN entry, speech is dropped before it can reach the LLM or any log. The PIN is checked in constant time against an HMAC of the stored code, and receipts record only "digit accepted" and match or mismatch.
 - **Grounded answers, fast.** The LLM sees only the synthetic case facts: vendor, invoice, amount, the last four digits of the old and new accounts, and the requester. It runs on Groq (`qwen3.8-27b`, falling back to `gpt-oss-20b`). If the first token takes longer than 800 ms, the line plays a scripted sentence instead of going silent. On live calls the first token arrived in 142–466 ms.
 - **Every Twilio request is signed.** `/twiml/*` webhooks and the ConversationRelay WebSocket handshake must carry a valid `X-Twilio-Signature`; forged or missing signatures get `403`. Twilio signs the WebSocket handshake over its `wss://` URL.
-- **Bounded cost.** The public bench can only ring the session's own `client:<sessionId>`; any phone-number target returns `403`. Each session may request 3 callbacks per 10 minutes, at most 2 calls may run at once across all sessions, and every call has a time limit. When a case reaches a final state, the server hangs the call up over REST, because ConversationRelay's `end` message did not always end the call.
+- **Bounded cost.** The public bench can only ring the session's own `client:<sessionId>`. Requests targeting a phone number return `403`. The bench allows 30 new sessions per rolling 10 minutes and 25 live public callback reservations per rolling 24 hours across sessions by default (`PAYGUARD_DAILY_CALLBACK_CAP`). Each session may request 3 callbacks per 10 minutes. Up to 2 calls can be open at once, and each call has a time limit. After approval, freeze, or deferral, the server requests a REST hangup to end the call after the goodbye message.
 - **Diagnosable at 3 AM.** `pnpm diag --sid <CallSid>` joins local receipts with Twilio call events: signature verdicts, WebSocket lifecycle, state transitions, LLM timing and the allowed DTMF stages. It never prints PINs or credentials.
 
 ## Run it locally (no Twilio account needed)
 
 ```bash
 pnpm install
-pnpm test          # 38 tests, including a property-based state-machine suite
+pnpm test          # Includes a property-based state-machine suite
 pnpm build
 PORT=3420 PAYGUARD_PUBLIC_BASE_URL=https://example.test \
 PAYGUARD_DB_PATH=./payguard.sqlite PAYGUARD_PIN_HMAC_KEY=change-me \

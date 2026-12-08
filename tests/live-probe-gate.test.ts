@@ -75,6 +75,16 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
     });
   });
 
+  test("normalizes the configured public base to its canonical HTTPS origin", () => {
+    const config = loadServiceConfig({
+      PORT: "3420",
+      PAYGUARD_PUBLIC_BASE_URL: "HTTPS://PayGuard.Example.Test/",
+      PAYGUARD_DB_PATH: ":memory:",
+      PAYGUARD_PIN_HMAC_KEY: SYNTHETIC_HMAC_KEY,
+    });
+    expect(config.publicBaseUrl).toBe("https://payguard.example.test");
+  });
+
   test("loadServiceConfig builds the production config from env and rejects missing or non-https settings without echoing the token", () => {
     const env = {
       PORT: "3420",
@@ -88,6 +98,7 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
       host: "127.0.0.1",
       port: 3420,
       publicBaseUrl: PUBLIC_BASE,
+      dailyCallbackCap: 25,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       dbPath: "/var/lib/payguard/payguard.sqlite",
       pinHmacKey: SYNTHETIC_HMAC_KEY,
@@ -413,6 +424,38 @@ describe("Live finding 2026-12-08 — ConversationRelay end frame did not hang u
     expect(engine.listReceipts({ caseId: "case-hangup-ok" })).toContainEqual(
       expect.objectContaining({ category: "WS_LIFECYCLE", stage: "terminal_hangup", verdict: "REQUESTED", callSid: "CA_HANGUP_OK" }),
     );
+  });
+
+  test("hangs up even when the terminal hangup receipt write throws", async () => {
+    const hangups: string[] = [];
+    const { engine, baseUrl } = await startWithHangup(hangups);
+    const caseId = "case-hangup-receipt-error";
+    const callSid = "CA_HANGUP_RECEIPT_ERROR";
+    engine.createCase({ ...BOUND_CASE, id: caseId });
+    const { attemptVersion } = engine.initiateOutbound(caseId);
+    engine.confirmOutboundDialed(caseId, attemptVersion!, callSid);
+    const writeReceipt = engine.recordDiagnosticReceipt;
+    const failedWrites: string[] = [];
+    engine.recordDiagnosticReceipt = (receipt) => {
+      if (receipt.stage === "terminal_hangup") {
+        failedWrites.push(receipt.verdict);
+        throw new Error("synthetic terminal receipt write failure");
+      }
+      return writeReceipt(receipt);
+    };
+    const ws = await openRelay(baseUrl, caseId, attemptVersion!);
+    const uncaught: string[] = [];
+    const onUncaught = (err: Error) => uncaught.push(err.message);
+    process.on("uncaughtException", onUncaught);
+    try {
+      ws.send(JSON.stringify({ type: "setup", callSid }));
+      ws.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      await settle(150);
+      expect(engine.getCase(caseId)?.state).toBe("FROZEN");
+      expect({ hangups, failedWrites, uncaught }).toEqual({ hangups: [callSid], failedWrites: ["REQUESTED"], uncaught: [] });
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
   });
 
   test("repeated interrupts while the caller keeps talking replay the interrupted clause once, not on every interrupt", async () => {

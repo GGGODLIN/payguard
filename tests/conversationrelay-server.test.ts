@@ -67,11 +67,12 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
 
   async function startTestServer(
     llmAdapter: LlmAdapter,
-    opts?: { llmTimeoutMs?: number; consentTimeoutMs?: number },
+    opts?: { llmTimeoutMs?: number; llmTotalTimeoutMs?: number; consentTimeoutMs?: number },
   ) {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     engine.createCase(SAMPLE_CASE);
     const app = createPayGuardServer({
+      ...opts,
       engine,
       twilioAuthToken: SYNTHETIC_AUTH_TOKEN,
       publicBaseUrl: "http://127.0.0.1",
@@ -165,6 +166,43 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "http_status")).toBe(true);
     expect(sigReceipts.some((r) => r.verdict === "REJECTED" && r.stage === "ws_upgrade")).toBe(true);
     expect(JSON.stringify(sigReceipts).includes(SYNTHETIC_AUTH_TOKEN)).toBe(false);
+  });
+
+  test("rejects duplicate Twilio HTTP query IDs with a 403 and a receipt without IDs", async () => {
+    const { app, engine } = await startTestServer({ answer: async () => "ok" });
+    const duplicateCase = "/twiml/outbound?caseId=a&caseId=b&attemptVersion=1";
+    expect((await app.inject({ method: "POST", url: duplicateCase })).statusCode).toBe(403);
+
+    const duplicateVersion = "/twiml/status?caseId=a&attemptVersion=1&attemptVersion=2";
+    const payload = { CallSid: "CA_DUPLICATE_QUERY", CallStatus: "completed" };
+    const status = await app.inject({
+      method: "POST", url: duplicateVersion, payload,
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${duplicateVersion}`, payload) },
+    });
+    expect(status.statusCode).toBe(403);
+    const receipts = engine.listReceipts();
+    expect(receipts).toMatchObject(["http_twiml", "http_status"].map((stage) => ({
+      caseId: null, attemptVersion: null, callSid: null, category: "SIGNATURE_CHECK", stage, verdict: "REJECTED",
+    })));
+  });
+
+  test("rejects duplicate Twilio WS query IDs with a 403 and a receipt without IDs", async () => {
+    const { baseUrl, engine } = await startTestServer({ answer: async () => "ok" });
+    const path = "/ws?caseId=a&caseId=b&attemptVersion=1";
+    const status = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${path}`);
+      ws.once("unexpected-response", (_request, response) => {
+        response.resume();
+        resolve(response.statusCode ?? 0);
+      });
+      ws.once("open", () => { ws.close(); resolve(101); });
+      ws.once("error", reject);
+    });
+    expect(status).toBe(403);
+    expect(engine.listReceipts()).toMatchObject([{
+      caseId: null, attemptVersion: null, callSid: null,
+      category: "SIGNATURE_CHECK", stage: "ws_upgrade", verdict: "REJECTED",
+    }]);
   });
 
   test("WS rejects unbound DTMF and non-object JSON frames safely, enforces strict chunk boundary resume/replay frames, and triggers consent silence timeout", async () => {
@@ -269,6 +307,47 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(engine.getCase("case-consent-timeout")?.state).toBe("FROZEN");
     expect(msgs2.some((m) => m.type === "end")).toBe(true);
     await closeWs(ws2);
+  });
+
+  test("aborts a stalled answer after its first token and plays the deterministic fallback", async () => {
+    const events: string[] = [];
+    const llm: LlmAdapter = {
+      answer: (_facts, _prompt, signal, onFirstToken) => {
+        signal.addEventListener("abort", () => events.push("aborted"), { once: true });
+        onFirstToken?.();
+        events.push("first token");
+        return new Promise<string>(() => {});
+      },
+    };
+    const { engine, baseUrl } = await startTestServer(llm, { llmTimeoutMs: 20, llmTotalTimeoutMs: 80 });
+    const caseId = SAMPLE_CASE.id!;
+    const { attemptVersion } = engine.initiateOutbound(caseId);
+    const callSid = "CA_LLM_STALLED";
+    engine.confirmOutboundDialed(caseId, attemptVersion!, callSid);
+    const path = `/ws?caseId=${caseId}&attemptVersion=${attemptVersion}`;
+    const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${path}`, {
+      headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${path}`) },
+    });
+    cleanups.push(() => closeWs(ws));
+    const frames = collectMessages(ws);
+    await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+    ws.send(JSON.stringify({ type: "setup", callSid }));
+    await waitForCount(frames, 2);
+    ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+    await waitForCount(frames, 3);
+
+    const beforePrompt = frames.length;
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "What should I do?" }));
+    await waitForCount(frames, beforePrompt + 1, 500);
+    expect(frames[beforePrompt]).toMatchObject({
+      type: "text",
+      token: "For Northstar Freight LLC invoice INV-2026-8841, amount $48,500.00, changing bank account ending 1104 to 9927. Press 1 to enter your 4-digit PIN, press 2 to defer, or press 9 to freeze.",
+    });
+    expect(events).toEqual(["first token", "aborted"]);
+    expect(engine.listReceipts({ caseId })).toContainEqual(expect.objectContaining({
+      callSid, category: "LLM_TIMING", verdict: "TIMEOUT_FALLBACK",
+      details: expect.objectContaining({ timeoutBudgetMs: 80 }),
+    }));
   });
 
   test("LLM TTFT deadline supports streaming first-token before timeout, beats abort-ignoring adapters, resumes interrupted clause after barge-in Q&A, blocks terminal setup reconnects, and isolates PIN digits/speech", async () => {

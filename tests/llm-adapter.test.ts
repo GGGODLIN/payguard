@@ -82,6 +82,39 @@ describe("Spec §6/§7 gap — Groq-backed LLM adapter for grounded Q&A", () => 
     expect(recorded[1]?.body).toEqual(expect.objectContaining({ reasoning_effort: "low" }));
   });
 
+  test("tries the next Groq model after malformed SSE before the first token", async () => {
+    const recorded: Recorded[] = [];
+    const adapter = createGroqLlmAdapter({
+      apiKey: FAKE_KEY,
+      models: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+      fetchImpl: fakeFetch([
+        () => new Response("data: {broken}\n\n", { status: 200 }),
+        () => sse(["Use the verification keypad."]),
+      ], recorded),
+    });
+    const tokenModels: unknown[] = [];
+    const answer = await adapter.answer(FACTS, "What now?", new AbortController().signal, () => {
+      tokenModels.push(recorded.at(-1)?.body.model);
+    });
+    expect(answer).toBe("Use the verification keypad.");
+    expect(recorded.map(({ body }) => body.model)).toEqual(["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]);
+    expect(tokenModels).toEqual(["openai/gpt-oss-20b"]);
+  });
+
+  test("propagates malformed SSE after the first token without switching Groq models", async () => {
+    const recorded: Recorded[] = [];
+    const adapter = createGroqLlmAdapter({
+      apiKey: FAKE_KEY,
+      models: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+      fetchImpl: fakeFetch([
+        () => new Response('data: {"choices":[{"delta":{"content":"First token"}}]}\n\ndata: {broken}\n\n', { status: 200 }),
+        () => sse(["Another model's answer."]),
+      ], recorded),
+    });
+    await expect(adapter.answer(FACTS, "What now?", new AbortController().signal)).rejects.toThrow(SyntaxError);
+    expect(recorded.map(({ body }) => body.model)).toEqual(["qwen/qwen3.8-27b"]);
+  });
+
   test("rejects without retrying when every model fails, and never puts the API key in the error", async () => {
     const recorded: Recorded[] = [];
     const adapter = createGroqLlmAdapter({

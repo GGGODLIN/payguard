@@ -13,7 +13,10 @@ export interface PayGuardServiceConfig {
   dbPath: string;
   pinHmacKey: string;
   voice?: JudgeVoiceConfig;
+  dailyCallbackCap: number;
 }
+
+export const DEFAULT_DAILY_CALLBACK_CAP = 25;
 
 const REQUIRED_ENV = [
   "PORT",
@@ -58,11 +61,17 @@ export function loadServiceConfig(env: Record<string, string | undefined>): PayG
   }
 
   const host = env.HOST?.trim() ?? "";
+  const dailyCapEnv = env.PAYGUARD_DAILY_CALLBACK_CAP?.trim();
+  const dailyCallbackCap = dailyCapEnv ? Number(dailyCapEnv) : DEFAULT_DAILY_CALLBACK_CAP;
+  if (!Number.isSafeInteger(dailyCallbackCap) || dailyCallbackCap < 1) {
+    throw new Error("PAYGUARD_DAILY_CALLBACK_CAP must be a positive integer");
+  }
 
   return {
     host: host.length > 0 ? host : "127.0.0.1",
     port,
-    publicBaseUrl,
+    publicBaseUrl: parsedBase.origin,
+    dailyCallbackCap,
     twilioAuthToken,
     dbPath: (env.PAYGUARD_DB_PATH ?? "").trim(),
     pinHmacKey: (env.PAYGUARD_PIN_HMAC_KEY ?? "").trim(),

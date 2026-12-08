@@ -1,3 +1,4 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import { afterEach, describe, expect, test } from "vitest";
 import twilio from "twilio";
 import WebSocket from "ws";
@@ -34,12 +35,17 @@ describe("Ticket 05 — judge bench public contracts", () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  function server(missing?: string, engineNow?: () => string) {
+  function server(missing?: string, engineNow?: () => string, options: {
+    dbPath?: string;
+    dailyCallbackCap?: number;
+    beforeDialConfirmation?: (call: ProbeCallRequest & { callSid: string }) => Promise<void>;
+  } = {}) {
     let clock = Date.parse("2026-12-08T12:00:00Z");
     const env: Record<string, string | undefined> = {
       PORT: "3420",
       PAYGUARD_PUBLIC_BASE_URL: PUBLIC_BASE,
-      PAYGUARD_DB_PATH: ":memory:",
+      PAYGUARD_DB_PATH: options.dbPath ?? ":memory:",
+      PAYGUARD_DAILY_CALLBACK_CAP: options.dailyCallbackCap?.toString(),
       PAYGUARD_PIN_HMAC_KEY: "synthetic-pin-hmac-key-for-bench",
       TWILIO_ACCOUNT_SID: `AC${"1".repeat(32)}`,
       TWILIO_AUTH_TOKEN: AUTH,
@@ -54,7 +60,9 @@ describe("Ticket 05 — judge bench public contracts", () => {
     const calls = {
       createCall: async (request: ProbeCallRequest) => {
         const callSid = `CA${String(dialed.length + 1).padStart(32, "0")}`;
-        dialed.push({ ...request, callSid });
+        const call = { ...request, callSid };
+        dialed.push(call);
+        if (options.beforeDialConfirmation) await options.beforeDialConfirmation(call);
         return { callSid };
       },
     };
@@ -66,6 +74,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
         live: config.voice && { ...config.voice, calls },
         pstnAllowlist: [ALLOWED, INTERNATIONAL],
         pstnOneTimeTokens: ADMIN_TOKENS,
+        dailyCallbackCap: config.dailyCallbackCap,
         now: () => clock,
       },
     };
@@ -121,7 +130,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
       return { digits, waitFor };
     }
 
-    return { app, bootstrap, timeline, callback, dialed, signedPost, status, relay, advance: (ms: number) => { clock += ms; } };
+    return { app, engine, bootstrap, timeline, callback, dialed, signedPost, status, relay, advance: (ms: number) => { clock += ms; } };
   }
 
   test("isolates concurrent sessions, cases and receipts, and issues only the owner's incoming Voice grant", async () => {
@@ -249,6 +258,58 @@ describe("Ticket 05 — judge bench public contracts", () => {
     expect(dialed.map(({ to }) => to)).toEqual([ALLOWED, ALLOWED, ALLOWED, ALLOWED]);
   });
 
+  test("keeps a deferred call's slot until its signed matching terminal status", async () => {
+    const { bootstrap, callback, dialed, relay, status, signedPost } = server();
+    const [a, b, c] = await Promise.all([bootstrap(), bootstrap(), bootstrap()]);
+    expect((await callback(a)).statusCode).toBe(202);
+    expect((await callback(b)).statusCode).toBe(202);
+    const call = dialed[0]!;
+    const phone = await relay(call);
+    phone.digits("12");
+    await phone.waitFor(a, "CALLBACK_LATER");
+
+    const expectFull = async () => {
+      const blocked = await callback(c);
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.json()).toEqual({ error: "CALLBACK_CAPACITY" });
+      expect(dialed).toHaveLength(2);
+    };
+    await expectFull();
+    await status(call, "in-progress");
+    await signedPost(call.statusCallback, { CallSid: dialed[1]!.callSid, CallStatus: "completed" });
+    await expectFull();
+
+    expect((await status(call, "completed")).json()).toMatchObject({ applied: false, state: "CALLBACK_LATER" });
+    expect((await callback(c)).statusCode).toBe(202);
+    expect(dialed.map(({ to }) => to)).toEqual([a, b, c].map(({ sessionId }) => `client:${sessionId}`));
+  });
+
+  test("releases a slot when the signed terminal status reaches the server before the REST reply", async () => {
+    const { bootstrap, callback, dialed, status, timeline } = server(undefined, undefined, {
+      beforeDialConfirmation: async (call) => {
+        if (dialed.length === 1) expect((await status(call, "busy")).statusCode).toBe(200);
+      },
+    });
+    const [a, b, c] = await Promise.all([bootstrap(), bootstrap(), bootstrap()]);
+    expect((await callback(a)).statusCode).toBe(202);
+    expect((await timeline(a)).json().case.state).toBe("FROZEN");
+    expect((await callback(b)).statusCode).toBe(202);
+    expect((await callback(c)).statusCode).toBe(202);
+    expect(dialed.map(({ to }) => to)).toEqual([a, b, c].map(({ sessionId }) => `client:${sessionId}`));
+  });
+
+  test("releases two stale dialing slots after 150 seconds on the bench clock", async () => {
+    const { bootstrap, callback, dialed, advance } = server(undefined, () => "2026-12-09T12:00:00.000Z");
+    const [a, b, c] = await Promise.all([bootstrap(), bootstrap(), bootstrap()]);
+    expect((await callback(a)).statusCode).toBe(202);
+    expect((await callback(b)).statusCode).toBe(202);
+    advance(150_000);
+    expect((await callback(c)).json()).toEqual({ error: "CALLBACK_CAPACITY" });
+    advance(1);
+    expect((await callback(c)).statusCode).toBe(202);
+    expect(dialed.map(({ to }) => to)).toEqual([a, b, c].map(({ sessionId }) => `client:${sessionId}`));
+  });
+
   test("enforces two concurrent reservations globally and at most three callbacks per judge per ten minutes", async () => {
     const { bootstrap, callback, dialed, relay, status, advance } = server();
     const [a, b, c] = await Promise.all([bootstrap(), bootstrap(), bootstrap()]);
@@ -261,6 +322,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
       const phone = await relay(call);
       phone.digits("12");
       await phone.waitFor(active, "CALLBACK_LATER");
+      expect((await status(call, "completed")).json()).toMatchObject({ applied: false, state: "CALLBACK_LATER" });
     };
     await defer(dialed[0]!);
     for (let n = 0; n < 2; n++) {
@@ -271,6 +333,73 @@ describe("Ticket 05 — judge bench public contracts", () => {
     expect(dialed.filter(({ to }) => to === `client:${active.sessionId}`)).toHaveLength(3);
     advance(10 * 60_000);
     expect((await callback(active)).statusCode).toBe(202);
+  });
+
+  test("caps public dials across sessions and restarts while leaving admin PSTN separate", async () => {
+    const dir = mkdtempSync(".test-daily-cap-");
+    cleanups.push(async () => rmSync(dir, { recursive: true }));
+    const options = { dbPath: `${dir}/payguard.sqlite`, dailyCallbackCap: 2 };
+    const engineNow = () => "2026-12-09T12:00:00.000Z";
+    const firstRun = server(undefined, engineNow, options);
+    const firstTwo = await Promise.all([firstRun.bootstrap(), firstRun.bootstrap()]);
+    for (const session of firstTwo) {
+      expect((await firstRun.callback(session)).statusCode).toBe(202);
+      expect((await firstRun.status(firstRun.dialed.at(-1)!, "completed")).statusCode).toBe(200);
+    }
+    const checkBlocked = async (run: typeof firstRun) => {
+      const before = run.dialed.length;
+      const blocked = await run.callback(await run.bootstrap());
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.json()).toEqual({ error: "DAILY_CALLBACK_CAP" });
+      expect(run.dialed).toHaveLength(before);
+    };
+    await checkBlocked(firstRun);
+    expect(firstRun.dialed).toHaveLength(2);
+    await cleanups.pop()!();
+
+    const secondRun = server(undefined, engineNow, options);
+    await checkBlocked(secondRun);
+    expect(secondRun.dialed).toHaveLength(0);
+    const admin = await secondRun.app.inject({
+      method: "POST", url: "/api/admin/pstn", headers: bearer(ADMIN_TOKENS[0]!), payload: { to: ALLOWED },
+    });
+    expect(admin.statusCode).toBe(202);
+    expect((await secondRun.status(secondRun.dialed[0]!, "completed")).statusCode).toBe(200);
+    secondRun.advance(86_400_000);
+    const nextSession = await secondRun.bootstrap();
+    expect((await secondRun.callback(nextSession)).statusCode).toBe(202);
+    expect(secondRun.dialed.map(({ to }) => to)).toEqual([ALLOWED, `client:${nextSession.sessionId}`]);
+  });
+
+  test("rejects the 31st session in ten minutes and keeps expired cases for diagnostics", async () => {
+    const { app, bootstrap, advance, timeline, callback, dialed, status, engine } = server();
+    const first = await bootstrap();
+    expect((await callback(first)).statusCode).toBe(202);
+    expect((await status(dialed[0]!, "completed")).statusCode).toBe(200);
+    for (let n = 1; n < 30; n++) await bootstrap();
+
+    const create = () => app.inject({ method: "POST", url: "/api/sessions" });
+    const blocked = await create();
+    expect(blocked.statusCode).toBe(429);
+    expect(blocked.json()).toEqual({ error: "SESSION_RATE_LIMIT" });
+    advance(599_999);
+    expect((await create()).statusCode).toBe(429);
+    advance(1);
+    await bootstrap();
+
+    advance(20 * 60_000);
+    await bootstrap();
+    const caseId = first.cases[0]!.id;
+    expect((await timeline(first)).statusCode).toBe(403);
+    expect(engine.getCase(caseId)).toMatchObject({ id: caseId, sessionId: first.sessionId, state: "FROZEN" });
+    expect(engine.listReceipts({ caseId })).toContainEqual(expect.objectContaining({ category: "INBOUND_REJECTED" }));
+  });
+
+  test("reads the daily public callback cap from the environment", () => {
+    expect(loadServiceConfig({
+      PORT: "3420", PAYGUARD_PUBLIC_BASE_URL: PUBLIC_BASE, PAYGUARD_DB_PATH: ":memory:",
+      PAYGUARD_PIN_HMAC_KEY: "synthetic-pin-hmac-key-for-bench", PAYGUARD_DAILY_CALLBACK_CAP: "2",
+    })).toMatchObject({ dailyCallbackCap: 2 });
   });
 
   test("serves controls using the backend mode and labels all credential-free replay receipts SEEDED_FIXTURE", async () => {

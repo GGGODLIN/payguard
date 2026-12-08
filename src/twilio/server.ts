@@ -27,6 +27,7 @@ export interface PayGuardServerOptions {
   publicBaseUrl: string;
   llmAdapter: LlmAdapter;
   llmTimeoutMs?: number;
+  llmTotalTimeoutMs?: number;
   consentTimeoutMs?: number;
   judgeBench?: JudgeBenchOptions;
   /** Ends a live call via Twilio REST; the relay `end` frame alone left calls open on 2026-12-08. */
@@ -102,30 +103,35 @@ async function raceWithDeadline(
   llmAdapter: LlmAdapter,
   facts: CasePublicFacts,
   prompt: string,
-  timeoutMs: number,
+  ttftTimeoutMs: number,
+  totalTimeoutMs: number,
   controller: AbortController,
-): Promise<{ status: "OK"; answer: string; ttftMs: number } | { status: "TIMEOUT" | "ERROR" }> {
+): Promise<
+  { status: "OK"; answer: string; ttftMs: number } |
+  { status: "TIMEOUT"; timeoutBudgetMs: number } |
+  { status: "ERROR" }
+> {
   const startedAt = Date.now();
-  let timer: ReturnType<typeof setTimeout> | null = null;
   let firstTokenAt: number | null = null;
-  let timedOut = false;
+  let firstTokenTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const clearTimer = (): void => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  };
-
+  const timeoutPromise = new Promise<{ status: "TIMEOUT"; timeoutBudgetMs: number }>((resolve) => {
+    const expire = (timeoutBudgetMs: number) => {
+      resolve({ status: "TIMEOUT", timeoutBudgetMs });
+      controller.abort();
+    };
+    firstTokenTimer = setTimeout(() => expire(ttftTimeoutMs), ttftTimeoutMs);
+    totalTimer = setTimeout(() => expire(totalTimeoutMs), totalTimeoutMs);
+  });
   const onFirstToken = (): void => {
-    if (firstTokenAt === null && !timedOut) {
+    if (firstTokenAt === null && !controller.signal.aborted) {
       firstTokenAt = Date.now();
-      clearTimer();
+      clearTimeout(firstTokenTimer);
     }
   };
-
-  const llmPromise = llmAdapter
-    .answer(facts, prompt, controller.signal, onFirstToken)
+  const llmPromise = Promise.resolve()
+    .then(() => llmAdapter.answer(facts, prompt, controller.signal, onFirstToken))
     .then((answer) => ({
       status: "OK" as const,
       answer,
@@ -133,19 +139,11 @@ async function raceWithDeadline(
     }))
     .catch(() => ({ status: "ERROR" as const }));
 
-  const timeoutPromise = new Promise<{ status: "TIMEOUT" }>((resolve) => {
-    timer = setTimeout(() => {
-      if (firstTokenAt !== null) return;
-      timedOut = true;
-      controller.abort();
-      resolve({ status: "TIMEOUT" });
-    }, timeoutMs);
-  });
-
   try {
     return await Promise.race([llmPromise, timeoutPromise]);
   } finally {
-    clearTimer();
+    clearTimeout(firstTokenTimer);
+    clearTimeout(totalTimer);
   }
 }
 
@@ -154,6 +152,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const baseUrl = options.publicBaseUrl.replace(/\/$/, "");
   const wsBaseUrl = baseUrl.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
   const llmTimeoutMs = options.llmTimeoutMs ?? 800;
+  const llmTotalTimeoutMs = options.llmTotalTimeoutMs ?? 4_000;
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
   // Long enough for the goodbye sentence to play before the REST hangup lands.
   const terminalHangupDelayMs = options.terminalHangupDelayMs ?? 8_000;
@@ -187,11 +186,10 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   ): boolean {
     const headerSig = request.headers["x-twilio-signature"];
     const sig = typeof headerSig === "string" ? headerSig : "";
-    const query = (request.query ?? {}) as Record<string, string | undefined>;
-    const caseId = query.caseId ?? null;
-    const parsedVersion = query.attemptVersion ? Number.parseInt(query.attemptVersion, 10) : null;
-    const attemptVersion = Number.isInteger(parsedVersion) ? parsedVersion : null;
-    const callSid = params.CallSid ?? null;
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const malformedQuery = [query.caseId, query.attemptVersion]
+      .some((value) => value !== undefined && typeof value !== "string");
+    const parsedVersion = typeof query.attemptVersion === "string" ? Number.parseInt(query.attemptVersion, 10) : null;
 
     // Twilio's docs only say "the request URL" for the WebSocket handshake, so the upgrade
     // accepts the wss:// form of the TwiML url as well as its https:// equivalent.
@@ -200,15 +198,15 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       candidateUrls.push(`${wsBaseUrl}${request.url}`);
     }
     const matchedUrl =
-      twilioAuthToken && sig.length > 0
+      !malformedQuery && twilioAuthToken && sig.length > 0
         ? candidateUrls.find((url) => twilio.validateRequest(twilioAuthToken, sig, url, params))
         : undefined;
     const valid = matchedUrl !== undefined;
 
     engine.recordDiagnosticReceipt({
-      caseId,
-      callSid,
-      attemptVersion,
+      caseId: !malformedQuery && typeof query.caseId === "string" ? query.caseId : null,
+      callSid: malformedQuery ? null : params.CallSid ?? null,
+      attemptVersion: !malformedQuery && Number.isInteger(parsedVersion) ? parsedVersion : null,
       category: "SIGNATURE_CHECK",
       stage,
       verdict: valid ? "VALID" : "REJECTED",
@@ -327,6 +325,13 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       Number.isInteger(attemptVersion) &&
       TERMINAL_TWILIO_STATUSES.has(callStatus)
     ) {
+      engine.recordDiagnosticReceipt({
+        caseId, callSid, attemptVersion,
+        category: "OUTBOUND_ENDED",
+        stage: "http_status",
+        verdict: callStatus,
+        details: {},
+      });
       const result = engine.handleActiveFailure(
         caseId,
         attemptVersion,
@@ -376,33 +381,31 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
           sendRelayEnd(socket, caseId);
           const hangupCall = options.hangupCall;
           if (!hangupCall || !callSid) return;
-          const timer = setTimeout(() => {
+          const recordHangup = (verdict: "REQUESTED" | "FAILED") => {
+            try {
+              engine.recordDiagnosticReceipt({
+                caseId,
+                callSid,
+                attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
+                category: "WS_LIFECYCLE",
+                stage: "terminal_hangup",
+                verdict,
+                details: {},
+              });
+            } catch {
+              // The receipt is best-effort even if SQLite is unavailable.
+            }
+          };
+          const timer = setTimeout(async () => {
             activeTimers.delete(timer);
             if (serverClosing) return;
-            engine.recordDiagnosticReceipt({
-              caseId,
-              callSid,
-              attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
-              category: "WS_LIFECYCLE",
-              stage: "terminal_hangup",
-              verdict: "REQUESTED",
-              details: {},
-            });
-            hangupCall(callSid).catch(() => {
-              try {
-                engine.recordDiagnosticReceipt({
-                  caseId,
-                  callSid,
-                  attemptVersion: Number.isInteger(attemptVersion) ? attemptVersion : null,
-                  category: "WS_LIFECYCLE",
-                  stage: "terminal_hangup",
-                  verdict: "FAILED",
-                  details: {},
-                });
-              } catch {
-                // Engine may already be closed during shutdown.
-              }
-            });
+            try {
+              const hangup = hangupCall(callSid);
+              recordHangup("REQUESTED");
+              await hangup;
+            } catch {
+              recordHangup("FAILED");
+            }
           }, terminalHangupDelayMs);
           activeTimers.add(timer);
         }
@@ -755,6 +758,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 gate.caseFacts,
                 voicePrompt,
                 llmTimeoutMs,
+                llmTotalTimeoutMs,
                 controller,
               );
 
@@ -797,7 +801,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                   category: "LLM_TIMING",
                   stage: "answer",
                   verdict,
-                  details: { elapsedMs, timeoutBudgetMs: llmTimeoutMs },
+                  details: { elapsedMs, timeoutBudgetMs: outcome.status === "TIMEOUT" ? outcome.timeoutBudgetMs : llmTimeoutMs },
                 });
                 sendRelayText(socket, buildDeterministicFallback(gate.caseFacts), {
                   interruptible: true,

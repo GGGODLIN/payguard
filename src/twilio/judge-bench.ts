@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import twilio from "twilio";
 import type { CaseRecord, DiagnosticReceipt, OutboundIntentResult, PayGuardEngine } from "../core/types.js";
-import type { JudgeVoiceConfig } from "../service-config.js";
+import { DEFAULT_DAILY_CALLBACK_CAP, type JudgeVoiceConfig } from "../service-config.js";
 import { JUDGE_BENCH_HTML, JUDGE_BENCH_JS } from "./judge-page.js";
 import { dispatchReservedCallback, US_E164, type CallbackCallCreator } from "./outbound.js";
 
@@ -10,6 +10,7 @@ export interface JudgeBenchOptions {
   live?: JudgeVoiceConfig & { calls: CallbackCallCreator };
   pstnAllowlist?: readonly string[];
   pstnOneTimeTokens?: readonly string[];
+  dailyCallbackCap?: number;
   now?: () => number;
 }
 
@@ -26,6 +27,7 @@ type CaseParams = SessionParams & { caseId: string };
 const SESSION_TTL_MS = 30 * 60_000;
 const VOICE_TTL_SECONDS = 300;
 const MAX_CALLS = 3;
+const MAX_SESSION_CREATIONS = 30;
 const WINDOW_MS = 10 * 60_000;
 const MAX_IN_PROGRESS = 2;
 const TIMELINE_CATEGORIES = new Set<DiagnosticReceipt["category"]>([
@@ -49,7 +51,7 @@ function hasKeysOutside(body: unknown, allowed: readonly string[]): boolean {
 
 function refusedIntent(reply: FastifyReply, { reason }: OutboundIntentResult) {
   if (reason === "PSTN_TOKEN_USED") return forbidden(reply);
-  if (reason === "PSTN_RATE_LIMIT" || reason === "CALLBACK_CAPACITY") {
+  if (reason === "PSTN_RATE_LIMIT" || reason === "CALLBACK_CAPACITY" || reason === "DAILY_CALLBACK_CAP") {
     return reply.code(429).send({ error: reason });
   }
   return reply.code(reason === "KILL_SWITCH_ACTIVE" ? 503 : 409).send({ error: reason });
@@ -117,9 +119,13 @@ export function registerJudgeBench(
   app.post("/api/sessions", async (request, reply) => {
     if (request.url.includes("?") || hasKeysOutside(request.body, [])) return forbidden(reply);
     const ts = now();
+    const recentExpiryCutoff = ts - WINDOW_MS + SESSION_TTL_MS;
+    let recentCreations = 0;
     for (const [id, session] of sessions) {
       if (session.expiresAt <= ts) sessions.delete(id);
+      else if (session.expiresAt > recentExpiryCutoff) recentCreations++;
     }
+    if (recentCreations >= MAX_SESSION_CREATIONS) return reply.code(429).send({ error: "SESSION_RATE_LIMIT" });
     const sessionId = `judge_${randomUUID().replaceAll("-", "")}`;
     const sessionToken = randomBytes(32).toString("base64url");
     const verificationPin = randomPin();
@@ -201,7 +207,11 @@ export function registerJudgeBench(
     if (session.callbackTimes.length >= MAX_CALLS) return reply.code(429).send({ error: "SESSION_RATE_LIMIT" });
 
     simulateInbound(record.id, fixture);
-    const intent = engine.initiateOutbound(record.id, { maxInProgress: MAX_IN_PROGRESS });
+    const intent = engine.initiateOutbound(record.id, live ? {
+      maxInProgress: MAX_IN_PROGRESS,
+      reservedAtMs: ts,
+      dailyCallbackCap: options.dailyCallbackCap ?? DEFAULT_DAILY_CALLBACK_CAP,
+    } : undefined);
     if (!intent.ok || intent.attemptVersion === undefined) return refusedIntent(reply, intent);
     session.callbackTimes.push(ts);
     if (live) return dial(record.id, intent.attemptVersion, reply);
@@ -225,11 +235,11 @@ export function registerJudgeBench(
     const caseId = `admin-${randomUUID()}`;
     const intent = engine.initiateOutbound(caseId, {
       maxInProgress: MAX_IN_PROGRESS,
+      reservedAtMs: now(),
       adminPstn: {
         tokenDigest: digest,
         maxCalls: MAX_CALLS,
         windowMs: WINDOW_MS,
-        reservedAtMs: now(),
         newCase: {
           ...SYNTHETIC_CASES[0]!,
           sessionId: "admin-pstn",

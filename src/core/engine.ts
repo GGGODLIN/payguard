@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { OUTBOUND_CALL_TIME_LIMIT_SECONDS } from "./types.js";
 import type {
   ActiveAttemptPhase,
   ActiveFailureReason,
@@ -27,6 +28,8 @@ const DIRECTION_LOCK_MESSAGE =
 const MAX_INVALID_CONSENT_ATTEMPTS = 3;
 const MAX_FAILED_PIN_ATTEMPTS = 3;
 const PIN_LENGTH = 4;
+const OUTBOUND_SLOT_TTL_MS = (OUTBOUND_CALL_TIME_LIMIT_SECONDS + 30) * 1_000;
+const DAILY_CALLBACK_WINDOW_MS = 24 * 60 * 60_000;
 
 const VALID_ACTIVE_PHASES: ReadonlySet<string> = new Set([
   "GREETING_CONSENT",
@@ -303,8 +306,8 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
 
   function insertReceipt(
     receipt: Omit<DiagnosticReceipt, "id" | "createdAt">,
+    createdAt = now(),
   ): DiagnosticReceipt {
-    const createdAt = now();
     const stmt = db.prepare(`
       INSERT INTO receipts (case_id, call_sid, attempt_version, category, stage, verdict, details_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -651,18 +654,52 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         }
 
         const ts = now();
+        const reservedAtMs = limits?.reservedAtMs ?? Date.parse(ts);
+        const reservedAt = new Date(reservedAtMs).toISOString();
         const pstnTarget = pstn ? (row?.callback_target ?? pstn.newCase.callbackTarget) : null;
         if (pstn && pstnTarget) {
           const used = db.prepare("SELECT 1 FROM pstn_dispatches WHERE token_digest = ?").get(pstn.tokenDigest);
           if (used) return { ok: false, reason: "PSTN_TOKEN_USED", caseId };
-          const since = new Date(pstn.reservedAtMs - pstn.windowMs).toISOString();
+          const since = new Date(reservedAtMs - pstn.windowMs).toISOString();
           const { count } = db.prepare("SELECT COUNT(*) AS count FROM pstn_dispatches WHERE target = ? AND created_at > ?")
             .get(pstnTarget, since) as { count: number };
           if (count >= pstn.maxCalls) return { ok: false, reason: "PSTN_RATE_LIMIT", caseId };
         }
+        if (limits?.dailyCallbackCap !== undefined) {
+          const since = new Date(reservedAtMs - DAILY_CALLBACK_WINDOW_MS).toISOString();
+          // Count reserved dials in the same transaction so concurrent sessions cannot overspend.
+          const { count } = db.prepare(`
+            SELECT COUNT(*) AS count FROM receipts AS intent
+            JOIN cases ON cases.id = intent.case_id
+            WHERE intent.category = 'OUTBOUND_INTENT' AND intent.stage = 'reserve_intent'
+              AND intent.created_at > ? AND cases.session_id GLOB 'judge_*'
+              AND cases.callback_target = 'client:' || cases.session_id
+              AND NOT EXISTS (
+                SELECT 1 FROM receipts AS dial
+                WHERE dial.case_id = intent.case_id AND dial.attempt_version = intent.attempt_version
+                  AND dial.category = 'OUTBOUND_DIALING' AND dial.call_sid LIKE 'replay-%'
+              )
+          `).get(since) as { count: number };
+          if (count >= limits.dailyCallbackCap) return { ok: false, reason: "DAILY_CALLBACK_CAP", caseId };
+        }
         if (limits) {
-          const { count } = db.prepare("SELECT COUNT(*) AS count FROM cases WHERE state = 'CALLBACK_IN_PROGRESS'")
-            .get() as { count: number };
+          const since = new Date(reservedAtMs - OUTBOUND_SLOT_TTL_MS).toISOString();
+          // The case can defer and change version before Twilio ends its previous call.
+          const { count } = db.prepare(`
+            SELECT COUNT(*) AS count FROM receipts AS intent
+            WHERE intent.category = 'OUTBOUND_INTENT' AND intent.stage = 'reserve_intent'
+              AND intent.created_at >= ?
+              AND NOT EXISTS (
+                SELECT 1 FROM receipts AS dial
+                WHERE dial.case_id = intent.case_id AND dial.attempt_version = intent.attempt_version
+                  AND dial.category = 'OUTBOUND_DIALING'
+                  AND (dial.call_sid LIKE 'replay-%' OR EXISTS (
+                    SELECT 1 FROM receipts AS ended
+                    WHERE ended.case_id = dial.case_id AND ended.attempt_version = dial.attempt_version
+                      AND ended.call_sid = dial.call_sid AND ended.category = 'OUTBOUND_ENDED'
+                  ))
+              )
+          `).get(since) as { count: number };
           if (count >= limits.maxInProgress) return { ok: false, reason: "CALLBACK_CAPACITY", caseId };
         }
 
@@ -691,7 +728,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
 
         if (pstn && pstnTarget) {
           db.prepare("INSERT INTO pstn_dispatches (token_digest, target, created_at) VALUES (?, ?, ?)")
-            .run(pstn.tokenDigest, pstnTarget, new Date(pstn.reservedAtMs).toISOString());
+            .run(pstn.tokenDigest, pstnTarget, reservedAt);
         }
         insertReceipt({
           caseId,
@@ -701,7 +738,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           stage: "reserve_intent",
           verdict: "INTENT_RECORDED",
           details: { attemptVersion: nextVersion },
-        });
+        }, reservedAt);
 
         return {
           ok: true,
@@ -719,6 +756,15 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
         const gate = validateLiveCallGate(row, caseId, attemptVersion, "confirm_outbound_dialed", {
           requireDialing: false,
         });
+        const recordCallCreated = () => insertReceipt({
+          caseId,
+          callSid,
+          attemptVersion,
+          category: "OUTBOUND_DIALING",
+          stage: "call_created",
+          verdict: "DIALING",
+          details: { attemptVersion },
+        });
         if (gate.status === "FROZEN_CORRUPTED") {
           return {
             applied: true,
@@ -728,6 +774,21 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           };
         }
         if (gate.status === "IGNORED") {
+          if (row?.outbound_status === "CLOSED" && row.current_attempt_version === attemptVersion &&
+              row.active_call_sid === null && callSid.trim()) {
+            // A terminal webhook can close the case before the REST reply supplies its CallSid.
+            const earlyEnd = db.prepare(`
+              SELECT 1 FROM receipts AS ended
+              WHERE ended.case_id = ? AND ended.attempt_version = ? AND ended.call_sid = ?
+                AND ended.category = 'OUTBOUND_ENDED' AND NOT EXISTS (
+                  SELECT 1 FROM receipts AS dial
+                  WHERE dial.case_id = ended.case_id AND dial.attempt_version = ended.attempt_version
+                    AND dial.category = 'OUTBOUND_DIALING'
+                )
+              LIMIT 1
+            `).get(caseId, attemptVersion, callSid);
+            if (earlyEnd) recordCallCreated();
+          }
           return {
             applied: false,
             ignoredReason: gate.ignoredReason,
@@ -755,15 +816,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
             AND current_attempt_version = ?
         `).run(callSid, ts, caseId, attemptVersion);
 
-        insertReceipt({
-          caseId,
-          callSid,
-          attemptVersion,
-          category: "OUTBOUND_DIALING",
-          stage: "call_created",
-          verdict: "DIALING",
-          details: { attemptVersion },
-        });
+        recordCallCreated();
 
         return {
           applied: true,

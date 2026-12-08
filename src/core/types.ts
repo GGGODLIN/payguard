@@ -19,6 +19,8 @@ export type AttemptPhase =
 
 export type OutboundStatus = "INTENT_RECORDED" | "DIALING" | "CLOSED";
 
+export const OUTBOUND_CALL_TIME_LIMIT_SECONDS = 120;
+
 export type ActiveFailureReason =
   | "ws_disconnect"
   | "consent_timeout"
@@ -84,6 +86,7 @@ export interface DiagnosticReceipt {
     | "INBOUND_REJECTED"
     | "OUTBOUND_INTENT"
     | "OUTBOUND_DIALING"
+    | "OUTBOUND_ENDED"
     | "STATE_TRANSITION"
     | "STALE_EVENT_IGNORED"
     | "DTMF_STAGE"
@@ -108,12 +111,13 @@ export interface InboundCallResult {
 
 export interface OutboundLimits {
   maxInProgress: number;
+  reservedAtMs: number;
+  dailyCallbackCap?: number;
   adminPstn?: {
     newCase: CreateCaseInput;
     tokenDigest: string;
     maxCalls: number;
     windowMs: number;
-    reservedAtMs: number;
   };
 }
 
@@ -125,6 +129,7 @@ export interface OutboundIntentResult {
     | "NOT_FOUND"
     | "KILL_SWITCH_ACTIVE"
     | "CALLBACK_CAPACITY"
+    | "DAILY_CALLBACK_CAP"
     | "PSTN_TOKEN_USED"
     | "PSTN_RATE_LIMIT";
   caseId: string;

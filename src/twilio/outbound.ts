@@ -1,5 +1,5 @@
 import twilio from "twilio";
-import type { PayGuardEngine } from "../core/types.js";
+import { OUTBOUND_CALL_TIME_LIMIT_SECONDS, type PayGuardEngine } from "../core/types.js";
 
 export interface CallbackCallRequest {
   to: string;
@@ -25,13 +25,6 @@ export function createTwilioCallbackCreator(accountSid: string, authToken: strin
   };
 }
 
-export function createTwilioCallHangup(accountSid: string, authToken: string): (callSid: string) => Promise<void> {
-  const client = twilio(accountSid, authToken);
-  return async (callSid) => {
-    await client.calls(callSid).update({ status: "completed" });
-  };
-}
-
 export async function dispatchReservedCallback(input: {
   engine: PayGuardEngine;
   calls: CallbackCallCreator;
@@ -54,7 +47,7 @@ export async function dispatchReservedCallback(input: {
       from,
       url: `${baseUrl}/twiml/outbound?${query}`,
       statusCallback: `${baseUrl}/twiml/status?${query}`,
-      timeLimit: 120,
+      timeLimit: OUTBOUND_CALL_TIME_LIMIT_SECONDS,
     }));
     if (!callSid.trim()) throw new Error("MISSING_CALL_SID");
     engine.confirmOutboundDialed(caseId, attemptVersion, callSid);

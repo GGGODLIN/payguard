@@ -1,7 +1,8 @@
 import { createPayGuardEngine } from "./core/engine.js";
 import { createGroqLlmAdapter } from "./llm/groq-adapter.js";
+import { createTwilioRestAdminAdapter } from "./ops/twilio-admin-adapter.js";
 import { loadServiceConfig } from "./service-config.js";
-import { createTwilioCallbackCreator, createTwilioCallHangup } from "./twilio/outbound.js";
+import { createTwilioCallbackCreator } from "./twilio/outbound.js";
 import { createPayGuardServer, type LlmAdapter } from "./twilio/server.js";
 
 // Without a Groq key every Q&A turn takes the deterministic scripted fallback.
@@ -29,12 +30,16 @@ async function main(): Promise<void> {
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
     llmAdapter,
-    hangupCall: config.voice ? createTwilioCallHangup(config.voice.accountSid, config.twilioAuthToken) : undefined,
+    hangupCall: config.voice && createTwilioRestAdminAdapter({
+      accountSid: config.voice.accountSid,
+      authToken: config.twilioAuthToken,
+    }).hangupCall,
     judgeBench: {
       live: config.voice && {
         ...config.voice,
         calls: createTwilioCallbackCreator(config.voice.accountSid, config.twilioAuthToken),
       },
+      dailyCallbackCap: config.dailyCallbackCap,
       pstnAllowlist: splitEnv("PSTN_ALLOWLIST"),
       pstnOneTimeTokens: splitEnv("PSTN_ONE_TIME_TOKENS"),
     },
