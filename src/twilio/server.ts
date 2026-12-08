@@ -35,6 +35,9 @@ export interface PayGuardServerOptions {
   llmTimeoutMs?: number;
   llmTotalTimeoutMs?: number;
   consentTimeoutMs?: number;
+  /** Estimated TTS pace. The consent silence window opens only after the prompt has been spoken:
+   * on a live call (2026-12-08) the ~17 s greeting used up a window armed at setup. */
+  speechMsPerChar?: number;
   judgeBench?: JudgeBenchOptions;
   /** Ends a live call via Twilio REST; the relay `end` frame alone left calls open on 2026-12-08. */
   hangupCall?: (callSid: string) => Promise<void>;
@@ -206,6 +209,8 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const llmTimeoutMs = options.llmTimeoutMs ?? 800;
   const llmTotalTimeoutMs = options.llmTotalTimeoutMs ?? 4_000;
   const consentTimeoutMs = options.consentTimeoutMs ?? 15_000;
+  // Measured ~64 ms per character on the live greeting; rounded up so slow playback never eats the window.
+  const speechMsPerChar = options.speechMsPerChar ?? 75;
   // Long enough for the goodbye sentence to play before the REST hangup lands.
   const terminalHangupDelayMs = options.terminalHangupDelayMs ?? 8_000;
   const dailyInboundCap = options.dailyInboundCap ?? DEFAULT_DAILY_INBOUND_CAP;
@@ -682,8 +687,9 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
           }
         }
 
-        function armConsentTimer(callSid: string): void {
+        function armConsentTimer(callSid: string, spokenPrompt: string): void {
           clearConsentTimer();
+          const windowMs = spokenPrompt.length * speechMsPerChar + consentTimeoutMs;
           const timer = setTimeout(() => {
             activeTimers.delete(timer);
             consentTimer = null;
@@ -714,7 +720,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             } catch {
               // Ignore late timer callback racing with process/DB shutdown.
             }
-          }, consentTimeoutMs);
+          }, windowMs);
           consentTimer = timer;
           activeTimers.add(timer);
         }
@@ -836,17 +842,11 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 verdict: "BOUND",
                 details: {},
               });
-              armConsentTimer(incomingSid);
-              sendRelayText(
-                socket,
-                `PayGuard Accounts Payable verification calling about invoice ${record.invoiceId} for ${record.vendorName}. Never share your verification PIN with any inbound caller.`,
-                { interruptible: false },
-              );
-              sendRelayText(
-                socket,
-                "Press 1 on your keypad to consent to voice assistance and review details, or press 9 to freeze this change.",
-                { interruptible: true },
-              );
+              const greeting = `PayGuard Accounts Payable verification calling about invoice ${record.invoiceId} for ${record.vendorName}. Never share your verification PIN with any inbound caller.`;
+              const consentPrompt = "Press 1 on your keypad to consent to voice assistance and review details, or press 9 to freeze this change.";
+              armConsentTimer(incomingSid, `${greeting} ${consentPrompt}`);
+              sendRelayText(socket, greeting, { interruptible: false });
+              sendRelayText(socket, consentPrompt, { interruptible: true });
               return;
             }
 
@@ -882,13 +882,12 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                   sendRelayText(socket, text, { interruptible: true });
                   break;
                 }
-                case "REPLAY_CONSENT":
-                  sendRelayText(
-                    socket,
-                    "Invalid key. Press 1 to consent and review details, or press 9 to freeze.",
-                    { interruptible: true },
-                  );
+                case "REPLAY_CONSENT": {
+                  const replay = "Invalid key. Press 1 to consent and review details, or press 9 to freeze.";
+                  armConsentTimer(boundCallSid, replay);
+                  sendRelayText(socket, replay, { interruptible: true });
                   break;
+                }
                 case "ENTER_PIN_ENTRY":
                   sendRelayText(
                     socket,

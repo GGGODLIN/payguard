@@ -67,7 +67,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
 
   async function startTestServer(
     llmAdapter: LlmAdapter,
-    opts?: { llmTimeoutMs?: number; llmTotalTimeoutMs?: number; consentTimeoutMs?: number },
+    opts?: { llmTimeoutMs?: number; llmTotalTimeoutMs?: number; consentTimeoutMs?: number; speechMsPerChar?: number },
   ) {
     const engine = createPayGuardEngine({ dbPath: ":memory:" });
     engine.createCase(SAMPLE_CASE);
@@ -79,6 +79,7 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
       llmAdapter,
       llmTimeoutMs: opts?.llmTimeoutMs ?? 800,
       consentTimeoutMs: opts?.consentTimeoutMs ?? 15_000,
+      speechMsPerChar: opts?.speechMsPerChar ?? 0,
     });
     const baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
     cleanups.push(async () => {
@@ -313,6 +314,49 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(engine.getCase("case-consent-timeout")?.state).toBe("FROZEN");
     expect(msgs2.some((m) => m.type === "end")).toBe(true);
     await closeWs(ws2);
+  });
+
+  test("consent silence window starts once the spoken prompt has played and restarts when the prompt is replayed", async () => {
+    const llm: LlmAdapter = { answer: async () => "ok", answerInbound: async () => "ok" };
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    async function setupCall(app: Awaited<ReturnType<typeof startTestServer>>, id: string, callSid: string) {
+      app.engine.createCase({ ...SAMPLE_CASE, id });
+      const intent = app.engine.initiateOutbound(id);
+      const path = `/ws?caseId=${id}&attemptVersion=${intent.attemptVersion}`;
+      const ws = new WebSocket(`${app.baseUrl.replace("http://", "ws://")}${path}`, {
+        headers: { "x-twilio-signature": signTwilio(`http://127.0.0.1${path}`) },
+      });
+      const msgs = collectMessages(ws);
+      await new Promise<void>((resolve, reject) => {
+        ws.on("open", () => resolve());
+        ws.on("error", reject);
+      });
+      ws.send(JSON.stringify({ type: "setup", callSid }));
+      await waitForCount(msgs, 2);
+      return { ws, msgs };
+    }
+
+    // The ~250-character greeting takes ~0.5 s to speak at 2 ms per character, so 150 ms of silence
+    // must be measured from the end of the prompt, not from setup.
+    const spoken = await startTestServer(llm, { consentTimeoutMs: 150, speechMsPerChar: 2 });
+    const a = await setupCall(spoken, "case-consent-spoken", "CA_SPOKEN_01");
+    await sleep(300);
+    expect(spoken.engine.getCase("case-consent-spoken")?.state).toBe("CALLBACK_IN_PROGRESS");
+    await waitForCount(a.msgs, 4, 2000);
+    expect(spoken.engine.getCase("case-consent-spoken")?.state).toBe("FROZEN");
+    await closeWs(a.ws);
+
+    // An invalid key replays the prompt; the caller gets a fresh silence window after the replay.
+    const replay = await startTestServer(llm, { consentTimeoutMs: 300, speechMsPerChar: 0 });
+    const b = await setupCall(replay, "case-consent-replay", "CA_REPLAY_01");
+    await sleep(200);
+    b.ws.send(JSON.stringify({ type: "dtmf", digit: "5" }));
+    await sleep(200);
+    expect(replay.engine.getCase("case-consent-replay")?.state).toBe("CALLBACK_IN_PROGRESS");
+    expect(replay.engine.getCase("case-consent-replay")?.activePhase).toBe("GREETING_CONSENT");
+    await waitForCount(b.msgs, 5, 2000);
+    expect(replay.engine.getCase("case-consent-replay")?.state).toBe("FROZEN");
+    await closeWs(b.ws);
   });
 
   test("aborts a stalled answer after its first token and plays the deterministic fallback", async () => {
