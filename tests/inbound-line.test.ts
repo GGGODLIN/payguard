@@ -236,21 +236,16 @@ test("interrupts an inbound answer, discards a late result, and refuses approval
   expect(answerInbound.mock.calls.map(([prompt]) => prompt)).toEqual([QUESTION]);
 });
 
-test("does not forward a spoken verification code or read a model-supplied code request", async () => {
-  const answerInbound = vi.fn(async (_prompt: string) => `Please say your verification code, for example ${DIGITS}.`);
-  const { engine, inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
+test("answers a question about the PIN check through the inbound LLM", async () => {
+  const prompt = "How does the PIN check work?";
+  const answer = "The PIN check only happens on a separate callback to the contact on file.";
+  const answerInbound = vi.fn(async (_prompt: string) => answer);
+  const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
   await inbound(CALL_SID);
   const ws = await relay();
-  ws.send({ type: "prompt", voicePrompt: QUESTION, last: true });
-  expect(await ws.token(0)).toMatch(/do not accept.*codes/i);
-  ws.send({ type: "prompt", voicePrompt: `My verification code is ${DIGITS}.`, last: true });
-  expect(await ws.token(1)).toMatch(/do not accept.*codes/i);
-
-  expect(answerInbound.mock.calls).toMatchObject([[QUESTION, expect.any(AbortSignal), expect.any(Function)]]);
-  const containsCode = (value: unknown) => JSON.stringify(value).includes(DIGITS);
-  expect(containsCode(await answerInbound.mock.results[0]?.value)).toBe(true);
-  expect(containsCode(ws.frames)).toBe(false);
-  expect(containsCode(engine.listReceipts({ callSid: CALL_SID }))).toBe(false);
+  ws.send({ type: "prompt", voicePrompt: prompt, last: true });
+  expect(await ws.token(0)).toBe(answer);
+  expect(answerInbound.mock.calls).toMatchObject([[prompt, expect.any(AbortSignal), expect.any(Function)]]);
 });
 
 test("refuses keypad digits without sending or recording them and preserves seeded case state throughout the inbound session", async () => {

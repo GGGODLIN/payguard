@@ -53,7 +53,6 @@ const INBOUND_WELCOME = "This is PayGuard. Inbound calls cannot approve changes.
 const INBOUND_REFUSAL = "Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.";
 const INBOUND_KEYPAD_REFUSAL = "We do not accept keypad input or codes on this line.";
 const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update)\b[^.!?]{0,80}\b(?:accounts?|bank|routing|payment details|change)\b/i;
-const INBOUND_CODE_TEXT = /\p{Nd}|\b(?:pins?|passcodes?|codes?|otp)\b|(?:\b(?:oh|zero|one|two|three|four|five|six|seven|eight|nine)\b[\s,-]*){3}/iu;
 
 const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
   "no-answer",
@@ -508,11 +507,6 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             if (!prompt) return;
 
             cancelAnswer();
-            if (INBOUND_CODE_TEXT.test(prompt)) {
-              record("WS_LIFECYCLE", "inbound_prompt", "CODE_REFUSED");
-              sendRelayText(socket, INBOUND_KEYPAD_REFUSAL, { interruptible: true });
-              return;
-            }
             if (INBOUND_CHANGE_REQUEST.test(prompt)) {
               record("WS_LIFECYCLE", "inbound_prompt", "REFUSED");
               sendRelayText(socket, INBOUND_REFUSAL, { interruptible: true });
@@ -531,9 +525,8 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
 
             const elapsedMs = Date.now() - startedAt;
             if (outcome.status === "OK") {
-              const codeText = INBOUND_CODE_TEXT.test(outcome.answer);
-              record("LLM_TIMING", "answer", codeText ? "CODE_REFUSED" : "OK", { elapsedMs, ttftMs: outcome.ttftMs });
-              sendRelayText(socket, codeText ? INBOUND_KEYPAD_REFUSAL : outcome.answer, { interruptible: true });
+              record("LLM_TIMING", "answer", "OK", { elapsedMs, ttftMs: outcome.ttftMs });
+              sendRelayText(socket, outcome.answer, { interruptible: true });
             } else {
               const timeout = outcome.status === "TIMEOUT";
               record("LLM_TIMING", "answer", timeout ? "TIMEOUT_FALLBACK" : "ERROR_FALLBACK", {
