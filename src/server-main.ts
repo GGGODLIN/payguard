@@ -1,8 +1,9 @@
 import { createPayGuardEngine } from "./core/engine.js";
 import { loadServiceConfig } from "./service-config.js";
+import { createTwilioCallbackCreator } from "./twilio/outbound.js";
 import { createPayGuardServer, type LlmAdapter } from "./twilio/server.js";
 
-// No LLM provider is wired yet (Ticket 05); every Q&A turn takes the deterministic scripted fallback.
+// Keep Q&A on the scripted fallback until an LLM provider is configured.
 const unconfiguredLlm: LlmAdapter = {
   answer: async () => {
     throw new Error("LLM_NOT_CONFIGURED");
@@ -12,11 +13,23 @@ const unconfiguredLlm: LlmAdapter = {
 async function main(): Promise<void> {
   const config = loadServiceConfig(process.env);
   const engine = createPayGuardEngine({ dbPath: config.dbPath, pinHmacKey: config.pinHmacKey });
+  for (const { caseId } of engine.listUnconfirmedIntents()) {
+    engine.reconcileAfterRestart(caseId, () => null);
+  }
+  const splitEnv = (name: string) => process.env[name]?.split(",").map((value) => value.trim()).filter(Boolean);
   const app = createPayGuardServer({
     engine,
     twilioAuthToken: config.twilioAuthToken,
     publicBaseUrl: config.publicBaseUrl,
     llmAdapter: unconfiguredLlm,
+    judgeBench: {
+      live: config.voice && {
+        ...config.voice,
+        calls: createTwilioCallbackCreator(config.voice.accountSid, config.twilioAuthToken),
+      },
+      pstnAllowlist: splitEnv("PSTN_ALLOWLIST"),
+      pstnOneTimeTokens: splitEnv("PSTN_ONE_TIME_TOKENS"),
+    },
   });
 
   await app.listen({ host: config.host, port: config.port });

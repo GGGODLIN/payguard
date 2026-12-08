@@ -1,22 +1,13 @@
 import { randomInt } from "node:crypto";
 import type { PayGuardEngine } from "../core/types.js";
+import { dispatchReservedCallback, US_E164, type CallbackCallCreator } from "../twilio/outbound.js";
 import { redactErrorMessage } from "./twilio-admin-adapter.js";
 
-export interface ProbeCallRequest {
-  to: string;
-  from: string;
-  url: string;
-  statusCallback: string;
-  timeLimit: number;
-}
-
-export interface ProbeCallCreator {
-  createCall(request: ProbeCallRequest): Promise<{ callSid: string }>;
-}
+export type { CallbackCallCreator as ProbeCallCreator, CallbackCallRequest as ProbeCallRequest } from "../twilio/outbound.js";
 
 export interface SelfLoopProbeInput {
   engine: PayGuardEngine;
-  calls: ProbeCallCreator;
+  calls: CallbackCallCreator;
   ownNumber: string;
   publicBaseUrl: string;
   caseId?: string;
@@ -24,10 +15,6 @@ export interface SelfLoopProbeInput {
   clientIdentity?: string;
   secretsToRedact?: string[];
 }
-
-const US_E164 = /^\+1\d{10}$/;
-// Caps a forgotten probe call at two minutes of ConversationRelay billing.
-const PROBE_TIME_LIMIT_SECONDS = 120;
 
 /**
  * Places one outbound callback from the account's own number so a real call exercises
@@ -71,25 +58,12 @@ export async function runSelfLoopProbe(
     throw new Error(`PROBE_INTENT_REJECTED: ${intent.reason ?? "UNKNOWN"}`);
   }
   const attemptVersion = intent.attemptVersion;
-  const query = `caseId=${encodeURIComponent(caseId)}&attemptVersion=${attemptVersion}`;
-
-  let callSid: string;
   try {
-    const created = await engine.runWithOutboundDispatchGate(() =>
-      calls.createCall({
-        to: target,
-        from: ownNumber,
-        url: `${baseUrl}/twiml/outbound?${query}`,
-        statusCallback: `${baseUrl}/twiml/status?${query}`,
-        timeLimit: PROBE_TIME_LIMIT_SECONDS,
-      }),
-    );
-    callSid = created.callSid;
+    const callSid = await dispatchReservedCallback({
+      engine, calls, from: ownNumber, publicBaseUrl: baseUrl, caseId, attemptVersion,
+    });
+    return { caseId, attemptVersion, callSid };
   } catch (err) {
-    engine.handleActiveFailure(caseId, attemptVersion, "failed");
     throw new Error(`PROBE_DIAL_FAILED: ${redactErrorMessage(err, input.secretsToRedact ?? [])}`);
   }
-
-  engine.confirmOutboundDialed(caseId, attemptVersion, callSid);
-  return { caseId, attemptVersion, callSid };
 }

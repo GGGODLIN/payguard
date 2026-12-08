@@ -97,7 +97,7 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
     );
 
     expect(() => loadServiceConfig({ PAYGUARD_PUBLIC_BASE_URL: PUBLIC_BASE })).toThrow(
-      "Missing required env: PORT, TWILIO_AUTH_TOKEN, PAYGUARD_DB_PATH, PAYGUARD_PIN_HMAC_KEY",
+      "Missing required env: PORT, PAYGUARD_DB_PATH, PAYGUARD_PIN_HMAC_KEY",
     );
     expect(() => loadServiceConfig({ ...env, PORT: "not-a-port" })).toThrow(
       "PORT must be an integer between 1 and 65535",

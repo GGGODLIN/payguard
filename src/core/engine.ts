@@ -13,6 +13,7 @@ import type {
   InboundCallResult,
   InterruptResult,
   OutboundIntentResult,
+  OutboundLimits,
   OutboundStatus,
   PayGuardEngine,
   PayGuardEngineOptions,
@@ -82,6 +83,7 @@ const TWILIO_WEBHOOK_FAILURE_REASONS: ReadonlySet<ActiveFailureReason> = new Set
   "busy",
   "failed",
   "canceled",
+  "completed",
 ]);
 
 export function normalizeUtcTimestamp(iso: string): string {
@@ -250,6 +252,12 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
     CREATE INDEX IF NOT EXISTS idx_receipts_case ON receipts(case_id);
     CREATE INDEX IF NOT EXISTS idx_receipts_call ON receipts(call_sid);
     CREATE INDEX IF NOT EXISTS idx_receipts_created ON receipts(created_at);
+
+    CREATE TABLE IF NOT EXISTS pstn_dispatches (
+      token_digest TEXT PRIMARY KEY,
+      target TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS system_flags (
       key TEXT PRIMARY KEY,
@@ -608,7 +616,7 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
       });
     },
 
-    initiateOutbound(caseId: string): OutboundIntentResult {
+    initiateOutbound(caseId: string, limits?: OutboundLimits): OutboundIntentResult {
       return runInTransaction(() => {
         if (isKillSwitchActiveInternal()) {
           insertReceipt({
@@ -623,14 +631,15 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           return { ok: false, reason: "KILL_SWITCH_ACTIVE", caseId };
         }
 
+        const pstn = limits?.adminPstn;
         const row = getCaseRow(caseId);
-        if (!row) {
+        if (!row && !pstn) {
           return { ok: false, reason: "NOT_FOUND", caseId };
         }
-        if (isTerminalState(row.state)) {
+        if (row && isTerminalState(row.state)) {
           return { ok: false, reason: "TERMINAL_STATE", caseId, state: row.state };
         }
-        if (row.state === "CALLBACK_IN_PROGRESS") {
+        if (row?.state === "CALLBACK_IN_PROGRESS") {
           return {
             ok: false,
             reason: "ALREADY_IN_PROGRESS",
@@ -641,8 +650,24 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           };
         }
 
-        const nextVersion = row.current_attempt_version + 1;
         const ts = now();
+        const pstnTarget = pstn ? (row?.callback_target ?? pstn.newCase.callbackTarget) : null;
+        if (pstn && pstnTarget) {
+          const used = db.prepare("SELECT 1 FROM pstn_dispatches WHERE token_digest = ?").get(pstn.tokenDigest);
+          if (used) return { ok: false, reason: "PSTN_TOKEN_USED", caseId };
+          const since = new Date(Date.parse(ts) - pstn.windowMs).toISOString();
+          const { count } = db.prepare("SELECT COUNT(*) AS count FROM pstn_dispatches WHERE target = ? AND created_at > ?")
+            .get(pstnTarget, since) as { count: number };
+          if (count >= pstn.maxCalls) return { ok: false, reason: "PSTN_RATE_LIMIT", caseId };
+        }
+        if (limits) {
+          const { count } = db.prepare("SELECT COUNT(*) AS count FROM cases WHERE state = 'CALLBACK_IN_PROGRESS'")
+            .get() as { count: number };
+          if (count >= limits.maxInProgress) return { ok: false, reason: "CALLBACK_CAPACITY", caseId };
+        }
+
+        if (!row && pstn) insertCaseInternal({ ...pstn.newCase, id: caseId });
+        const nextVersion = (row?.current_attempt_version ?? 0) + 1;
         const res = db
           .prepare(`
             UPDATE cases
@@ -664,6 +689,10 @@ export function createPayGuardEngine(options: PayGuardEngineOptions): PayGuardEn
           return { ok: false, reason: "ALREADY_IN_PROGRESS", caseId };
         }
 
+        if (pstn && pstnTarget) {
+          db.prepare("INSERT INTO pstn_dispatches (token_digest, target, created_at) VALUES (?, ?, ?)")
+            .run(pstn.tokenDigest, pstnTarget, ts);
+        }
         insertReceipt({
           caseId,
           callSid: null,

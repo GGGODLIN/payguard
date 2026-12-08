@@ -26,6 +26,7 @@ export type ActiveFailureReason =
   | "busy"
   | "failed"
   | "canceled"
+  | "completed"
   | "corrupted_state";
 
 export interface CreateCaseInput {
@@ -105,9 +106,21 @@ export interface InboundCallResult {
   message: string;
 }
 
+export interface OutboundLimits {
+  maxInProgress: number;
+  adminPstn?: { newCase: CreateCaseInput; tokenDigest: string; maxCalls: number; windowMs: number };
+}
+
 export interface OutboundIntentResult {
   ok: boolean;
-  reason?: "ALREADY_IN_PROGRESS" | "TERMINAL_STATE" | "NOT_FOUND" | "KILL_SWITCH_ACTIVE";
+  reason?:
+    | "ALREADY_IN_PROGRESS"
+    | "TERMINAL_STATE"
+    | "NOT_FOUND"
+    | "KILL_SWITCH_ACTIVE"
+    | "CALLBACK_CAPACITY"
+    | "PSTN_TOKEN_USED"
+    | "PSTN_RATE_LIMIT";
   caseId: string;
   attemptVersion?: number;
   outboundStatus?: OutboundStatus;
@@ -175,7 +188,7 @@ export interface PayGuardEngine {
     from: string;
     syntheticCase?: CreateCaseInput;
   }): InboundCallResult;
-  initiateOutbound(caseId: string): OutboundIntentResult;
+  initiateOutbound(caseId: string, limits?: OutboundLimits): OutboundIntentResult;
   confirmOutboundDialed(caseId: string, attemptVersion: number, callSid: string): TransitionResult;
   reconcileAfterRestart(
     caseId: string,

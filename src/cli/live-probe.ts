@@ -1,7 +1,7 @@
-import twilio from "twilio";
 import { createPayGuardEngine } from "../core/engine.js";
 import { runSelfLoopProbe } from "../ops/live-probe.js";
 import { redactErrorMessage } from "../ops/twilio-admin-adapter.js";
+import { createTwilioCallbackCreator } from "../twilio/outbound.js";
 
 async function main(): Promise<void> {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
@@ -15,7 +15,6 @@ async function main(): Promise<void> {
     );
   }
 
-  const client = twilio(accountSid, authToken);
   const engine = createPayGuardEngine({ dbPath });
   try {
     const result = await runSelfLoopProbe({
@@ -24,20 +23,7 @@ async function main(): Promise<void> {
       publicBaseUrl,
       clientIdentity: process.env.PAYGUARD_PROBE_CLIENT_IDENTITY,
       secretsToRedact: [authToken],
-      calls: {
-        createCall: async (req) => {
-          const call = await client.calls.create({
-            to: req.to,
-            from: req.from,
-            url: req.url,
-            method: "POST",
-            statusCallback: req.statusCallback,
-            statusCallbackMethod: "POST",
-            timeLimit: req.timeLimit,
-          });
-          return { callSid: call.sid };
-        },
-      },
+      calls: createTwilioCallbackCreator(accountSid, authToken),
     });
     console.log(JSON.stringify(result));
   } finally {

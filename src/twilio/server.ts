@@ -10,6 +10,7 @@ import {
   buildReadoutChunks,
   resolveInterruptedChunk,
 } from "./chunk-adapter.js";
+import { registerJudgeBench, type JudgeBenchOptions } from "./judge-bench.js";
 
 export interface LlmAdapter {
   answer(
@@ -27,13 +28,15 @@ export interface PayGuardServerOptions {
   llmAdapter: LlmAdapter;
   llmTimeoutMs?: number;
   consentTimeoutMs?: number;
+  judgeBench?: JudgeBenchOptions;
 }
 
-const TERMINAL_TWILIO_FAILURE_STATUSES: ReadonlySet<string> = new Set([
+const TERMINAL_TWILIO_STATUSES: ReadonlySet<string> = new Set([
   "no-answer",
   "busy",
   "failed",
   "canceled",
+  "completed",
 ]);
 
 function escapeXml(raw: string): string {
@@ -151,6 +154,12 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
   const app = Fastify({ logger: false });
   app.register(formbody);
   app.register(websocket);
+  app.register(async (instance) => {
+    registerJudgeBench(instance, engine, baseUrl, {
+      ...options.judgeBench,
+      live: twilioAuthToken ? options.judgeBench?.live : undefined,
+    });
+  });
 
   let serverClosing = false;
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -184,7 +193,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       candidateUrls.push(`${wsBaseUrl}${request.url}`);
     }
     const matchedUrl =
-      sig.length > 0
+      twilioAuthToken && sig.length > 0
         ? candidateUrls.find((url) => twilio.validateRequest(twilioAuthToken, sig, url, params))
         : undefined;
     const valid = matchedUrl !== undefined;
@@ -249,8 +258,11 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     const caseId = query.caseId ?? "";
     const attemptVersion = Number.parseInt(query.attemptVersion ?? "", 10);
     const record = caseId ? engine.getCase(caseId) : null;
+    const callSid = params.CallSid?.trim();
 
-    if (!record || !Number.isInteger(attemptVersion) || attemptVersion < 1) {
+    if (!record || record.state !== "CALLBACK_IN_PROGRESS" ||
+        record.currentAttemptVersion !== attemptVersion || !callSid ||
+        (record.activeCallSid && record.activeCallSid !== callSid)) {
       const xml = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         "<Response>",
@@ -306,7 +318,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
     if (
       caseId &&
       Number.isInteger(attemptVersion) &&
-      TERMINAL_TWILIO_FAILURE_STATUSES.has(callStatus)
+      TERMINAL_TWILIO_STATUSES.has(callStatus)
     ) {
       const result = engine.handleActiveFailure(
         caseId,
