@@ -839,7 +839,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
               armConsentTimer(incomingSid);
               sendRelayText(
                 socket,
-                `PayGuard Accounts Payable verification calling regarding case ${record.id} for ${record.vendorName}. Never share this code with any inbound caller.`,
+                `PayGuard Accounts Payable verification calling about invoice ${record.invoiceId} for ${record.vendorName}. Never share your verification PIN with any inbound caller.`,
                 { interruptible: false },
               );
               sendRelayText(
@@ -918,7 +918,7 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
                 case "PIN_APPROVED":
                   sendRelayText(
                     socket,
-                    `Verified. Bank-account change for case ${caseId} is approved. Goodbye.`,
+                    `Verified. The bank-account change for invoice ${record.invoiceId} is approved. Goodbye.`,
                     { interruptible: false },
                   );
                   endTerminalCall(boundCallSid);

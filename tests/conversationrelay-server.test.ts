@@ -251,6 +251,10 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     ws.send(JSON.stringify({ type: "setup", callSid: "CA_OUT_01" }));
     await waitForCount(msgs, 2);
     expect(msgs.some((m) => m.type === "text" && m.interruptible === false)).toBe(true);
+    // The greeting is spoken aloud: name the invoice the vendor knows, never the internal random case id.
+    const greeting = msgs.filter((m) => m.type === "text").map((m) => String(m.token ?? "")).join(" ");
+    expect(greeting).toContain("invoice INV-2026-8841");
+    expect(greeting.includes("case-cr-101")).toBe(false);
 
     // Grant consent -> emits ordered readout chunks
     const beforeConsent = msgs.length;
@@ -466,6 +470,9 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     await waitForCount(msgs, beforeApprove + 2);
     expect(msgs.some((m) => m.type === "end")).toBe(true);
     expect(engine.getCase("case-cr-101")?.state).toBe("APPROVED");
+    const approval = msgs.slice(beforeApprove).map((m) => String(m.token ?? "")).join(" ");
+    expect(approval).toContain("invoice INV-2026-8841 is approved");
+    expect(approval.includes("case-cr-101")).toBe(false);
 
     await closeWs(ws);
 
