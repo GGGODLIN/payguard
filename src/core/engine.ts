@@ -24,7 +24,7 @@ import type {
 
 const INITIATOR_FROZEN_NOTICE = "Change NOT approved; contact vendor via original directory";
 const DIRECTION_LOCK_MESSAGE =
-  "Inbound calls can never authorize bank-account changes. A separate out-of-band callback to the pre-registered contact is required.";
+  "Inbound calls can never authorize bank-account changes. A separate out-of-band callback to the pre-registered contact is required. To try a verification callback, open the PayGuard judge bench in your browser.";
 const MAX_INVALID_CONSENT_ATTEMPTS = 3;
 const MAX_FAILED_PIN_ATTEMPTS = 3;
 const PIN_LENGTH = 4;

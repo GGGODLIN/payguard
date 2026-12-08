@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import twilio from "twilio";
 import WebSocket from "ws";
 import { createPayGuardEngine } from "../src/core/engine.js";
-import type { ProbeCallRequest } from "../src/ops/live-probe.js";
+import type { CallbackCallRequest } from "../src/twilio/outbound.js";
 import { loadServiceConfig } from "../src/service-config.js";
 import { createPayGuardServer } from "../src/twilio/server.js";
 
@@ -38,7 +38,7 @@ describe("Ticket 05 — judge bench public contracts", () => {
   function server(missing?: string, engineNow?: () => string, options: {
     dbPath?: string;
     dailyCallbackCap?: number;
-    beforeDialConfirmation?: (call: ProbeCallRequest & { callSid: string }) => Promise<void>;
+    beforeDialConfirmation?: (call: CallbackCallRequest & { callSid: string }) => Promise<void>;
   } = {}) {
     let clock = Date.parse("2026-12-08T12:00:00Z");
     const env: Record<string, string | undefined> = {
@@ -56,9 +56,9 @@ describe("Ticket 05 — judge bench public contracts", () => {
     if (missing) delete env[missing];
     const config = loadServiceConfig(env);
     const engine = createPayGuardEngine({ ...config, now: engineNow ?? (() => new Date(clock).toISOString()) });
-    const dialed: Array<ProbeCallRequest & { callSid: string }> = [];
+    const dialed: Array<CallbackCallRequest & { callSid: string }> = [];
     const calls = {
-      createCall: async (request: ProbeCallRequest) => {
+      createCall: async (request: CallbackCallRequest) => {
         const callSid = `CA${String(dialed.length + 1).padStart(32, "0")}`;
         const call = { ...request, callSid };
         dialed.push(call);

@@ -110,6 +110,8 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(goodInbound.statusCode).toBe(200);
     expect(goodInbound.body).toContain("<Response>");
     expect(goodInbound.body.toLowerCase()).toContain("inbound");
+    // Spec §4: Direction Lock also directs unverified callers to the browser judge bench.
+    expect(goodInbound.body.toLowerCase()).toContain("judge bench");
 
     const badStatus = await app.inject({
       method: "POST",

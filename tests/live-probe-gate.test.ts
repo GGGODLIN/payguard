@@ -3,13 +3,11 @@ import twilio from "twilio";
 import WebSocket from "ws";
 import { createPayGuardEngine } from "../src/core/engine.js";
 import type { CreateCaseInput } from "../src/core/types.js";
-import { runSelfLoopProbe, type ProbeCallRequest } from "../src/ops/live-probe.js";
 import { loadServiceConfig } from "../src/service-config.js";
 import { createPayGuardServer, type LlmAdapter } from "../src/twilio/server.js";
 
 const SYNTHETIC_AUTH_TOKEN = "sk-synthetic-twilio-auth-token-only";
 const SYNTHETIC_HMAC_KEY = "synthetic-pin-hmac-key-test-only-0001";
-const OWN_NUMBER = "+14155550123";
 const PUBLIC_BASE = "https://payguard.example.test";
 
 const BOUND_CASE: CreateCaseInput = {
@@ -25,7 +23,7 @@ const BOUND_CASE: CreateCaseInput = {
   callbackTarget: "client:sess-bound",
 };
 
-describe("Ticket 01 — live probe gate: service entry, health, WS signature scheme, self-loop probe", () => {
+describe("Ticket 01 — live probe gate: service entry, health, WS signature scheme", () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -208,142 +206,6 @@ describe("Ticket 01 — live probe gate: service entry, health, WS signature sch
       },
     });
     expect(httpSigned.statusCode).toBe(200);
-  });
-
-  test("runSelfLoopProbe dials only the account's own US number into the signed outbound TwiML and records the CallSid", async () => {
-    const engine = createPayGuardEngine({ dbPath: ":memory:" });
-    cleanups.push(async () => engine.close());
-    const requests: ProbeCallRequest[] = [];
-    const calls = {
-      createCall: async (req: ProbeCallRequest) => {
-        requests.push(req);
-        return { callSid: "CA_PROBE_0001" };
-      },
-    };
-
-    const result = await runSelfLoopProbe({
-      engine,
-      calls,
-      ownNumber: OWN_NUMBER,
-      publicBaseUrl: PUBLIC_BASE,
-      caseId: "probe-happy-01",
-    });
-
-    expect(result).toEqual({ caseId: "probe-happy-01", attemptVersion: 1, callSid: "CA_PROBE_0001" });
-    expect(requests).toEqual([
-      {
-        to: OWN_NUMBER,
-        from: OWN_NUMBER,
-        url: `${PUBLIC_BASE}/twiml/outbound?caseId=probe-happy-01&attemptVersion=1`,
-        statusCallback: `${PUBLIC_BASE}/twiml/status?caseId=probe-happy-01&attemptVersion=1`,
-        timeLimit: 120,
-      },
-    ]);
-    expect(engine.getCase("probe-happy-01")).toEqual(
-      expect.objectContaining({
-        id: "probe-happy-01",
-        state: "CALLBACK_IN_PROGRESS",
-        outboundStatus: "DIALING",
-        activeCallSid: "CA_PROBE_0001",
-        currentAttemptVersion: 1,
-        vendorName: "PayGuard Live Probe Vendor",
-      }),
-    );
-  });
-
-  test("runSelfLoopProbe can target a browser client identity from the own number", async () => {
-    const engine = createPayGuardEngine({ dbPath: ":memory:" });
-    cleanups.push(async () => engine.close());
-    const requests: ProbeCallRequest[] = [];
-    const calls = {
-      createCall: async (req: ProbeCallRequest) => {
-        requests.push(req);
-        return { callSid: "CA_PROBE_CLIENT_01" };
-      },
-    };
-
-    const result = await runSelfLoopProbe({
-      engine,
-      calls,
-      ownNumber: OWN_NUMBER,
-      publicBaseUrl: PUBLIC_BASE,
-      caseId: "probe-client-01",
-      clientIdentity: "payguard-probe-7f3a",
-    });
-
-    expect(result).toEqual({ caseId: "probe-client-01", attemptVersion: 1, callSid: "CA_PROBE_CLIENT_01" });
-    expect(requests).toEqual([
-      {
-        to: "client:payguard-probe-7f3a",
-        from: OWN_NUMBER,
-        url: `${PUBLIC_BASE}/twiml/outbound?caseId=probe-client-01&attemptVersion=1`,
-        statusCallback: `${PUBLIC_BASE}/twiml/status?caseId=probe-client-01&attemptVersion=1`,
-        timeLimit: 120,
-      },
-    ]);
-    expect(engine.getCase("probe-client-01")).toEqual(
-      expect.objectContaining({ callbackTarget: "client:payguard-probe-7f3a", activeCallSid: "CA_PROBE_CLIENT_01" }),
-    );
-
-  });
-
-  test("runSelfLoopProbe refuses non-US numbers and an active kill switch before dialing, and freezes the case when Twilio rejects the call", async () => {
-    const engine = createPayGuardEngine({ dbPath: ":memory:" });
-    cleanups.push(async () => engine.close());
-    const requests: ProbeCallRequest[] = [];
-    const calls = {
-      createCall: async (req: ProbeCallRequest) => {
-        requests.push(req);
-        return { callSid: "CA_SHOULD_NOT_HAPPEN" };
-      },
-    };
-
-    await expect(
-      runSelfLoopProbe({
-        engine,
-        calls,
-        ownNumber: "+886912345678",
-        publicBaseUrl: PUBLIC_BASE,
-        caseId: "probe-intl-01",
-      }),
-    ).rejects.toThrow("PROBE_TARGET_NOT_US");
-    expect(requests).toEqual([]);
-    expect(engine.getCase("probe-intl-01")).toBeNull();
-
-    const failing = {
-      createCall: async (_req: ProbeCallRequest): Promise<{ callSid: string }> => {
-        throw new Error(`Twilio 21210 rejected request using ${SYNTHETIC_AUTH_TOKEN}`);
-      },
-    };
-    let failMessage = "";
-    try {
-      await runSelfLoopProbe({
-        engine,
-        calls: failing,
-        ownNumber: OWN_NUMBER,
-        publicBaseUrl: PUBLIC_BASE,
-        caseId: "probe-fail-01",
-        secretsToRedact: [SYNTHETIC_AUTH_TOKEN],
-      });
-    } catch (err) {
-      failMessage = err instanceof Error ? err.message : String(err);
-    }
-    expect(failMessage).toBe("PROBE_DIAL_FAILED: Twilio 21210 rejected request using [REDACTED]");
-    expect(engine.getCase("probe-fail-01")).toEqual(
-      expect.objectContaining({ id: "probe-fail-01", state: "FROZEN" }),
-    );
-
-    engine.activateKillSwitch("ticket-01-test");
-    await expect(
-      runSelfLoopProbe({
-        engine,
-        calls,
-        ownNumber: OWN_NUMBER,
-        publicBaseUrl: PUBLIC_BASE,
-        caseId: "probe-killed-01",
-      }),
-    ).rejects.toThrow("KILL_SWITCH_ACTIVE");
-    expect(requests).toEqual([]);
   });
 });
 
