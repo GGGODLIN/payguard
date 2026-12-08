@@ -277,7 +277,9 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
       '<?xml version="1.0" encoding="UTF-8"?>',
       "<Response>",
       "  <Connect>",
-      `    <ConversationRelay url="${escapeXml(wsUrl)}" dtmfDetection="true" interruptible="true" hints="${escapeXml(hints)}" />`,
+      // reportInputDuringAgentSpeech defaults to "none": keypad presses made while the greeting plays
+      // would be dropped. Only DTMF is reported mid-speech; speech prompts stay suppressed.
+      `    <ConversationRelay url="${escapeXml(wsUrl)}" dtmfDetection="true" reportInputDuringAgentSpeech="dtmf" interruptible="true" hints="${escapeXml(hints)}" />`,
       "  </Connect>",
       "</Response>",
     ].join("\n");

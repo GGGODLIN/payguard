@@ -184,6 +184,10 @@ describe("Ticket 03 — ConversationRelay WebSocket Orchestrator, Adapter Interr
     expect(twimlRes.statusCode).toBe(200);
     expect(twimlRes.body).toContain("<ConversationRelay");
     expect(twimlRes.body).toContain("Northstar Freight LLC");
+    // Twilio's reportInputDuringAgentSpeech default became "none" (May 2025): without "dtmf",
+    // keypad presses during the greeting are dropped and consent silently times out (live call 2026-12-08).
+    expect(twimlRes.body).toContain('dtmfDetection="true"');
+    expect(twimlRes.body).toContain('reportInputDuringAgentSpeech="dtmf"');
 
     const wsPath = `/ws?caseId=case-cr-101&attemptVersion=${v}`;
     const ws = new WebSocket(`${baseUrl.replace("http://", "ws://")}${wsPath}`, {
