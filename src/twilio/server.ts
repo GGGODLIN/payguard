@@ -53,6 +53,9 @@ const INBOUND_WELCOME = "This is PayGuard. Inbound calls cannot approve changes.
 const INBOUND_REFUSAL = "Inbound calls cannot approve, change, or confirm bank accounts. A separate callback to the pre-registered contact is required.";
 const INBOUND_KEYPAD_REFUSAL = "We do not accept keypad input or codes on this line.";
 const INBOUND_CHANGE_REQUEST = /\b(?:approve|authori[sz]e|change|confirm|replace|switch|update|sign[ -]+off|verify|validate|accept|process|register|set[ -]+up|add)\b[^.!?\n]{0,80}\b(?:accounts?|bank|routing|payment details|payment instructions|change)\b/i;
+// ConversationRelay finalizes a prompt at every pause, so a caller's "Okay." arrived on its own on a
+// live call (2026-12-08) and its context-free answer played instead of the real question's answer.
+const INBOUND_FILLER = /^(?:(?:ok(?:ay)?|uh(?:[- ]?huh)?|um+|hmm+|mm+(?:[- ]?hmm)?|right|alright|all right|sure|yeah|yep|yes|so|well|oh|and|then)[\s,.!?-]*)+$/i;
 const INBOUND_RESULT_WORDS = "approved|authori[sz]ed|updated|changed|confirmed|switched|processed";
 const INBOUND_ACCOUNT_RESULT = new RegExp(
   String.raw`(?:^\s*|\b(?:i|we|payguard|has|have|had|was|were)\s+(?:(?:just|already|now|been)\s+)*)(?:${INBOUND_RESULT_WORDS})\b` +
@@ -532,6 +535,10 @@ export function createPayGuardServer(options: PayGuardServerOptions): FastifyIns
             if (frame.type !== "prompt" || frame.last === false || typeof frame.voicePrompt !== "string") return;
             const prompt = frame.voicePrompt.trim();
             if (!prompt) return;
+            if (INBOUND_FILLER.test(prompt)) {
+              record("WS_LIFECYCLE", "inbound_prompt", "FILLER_IGNORED");
+              return;
+            }
 
             cancelAnswer();
             if (INBOUND_CHANGE_REQUEST.test(prompt)) {

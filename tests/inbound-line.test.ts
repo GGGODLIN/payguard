@@ -307,6 +307,21 @@ test("answers a question about the PIN check through the inbound LLM", async () 
   expect(answerInbound.mock.calls).toMatchObject([[prompt, expect.any(AbortSignal), expect.any(Function)]]);
 });
 
+test("ignores filler-only utterances and answers the next real question", async () => {
+  const question = "Okay, so how does the verification work?";
+  const answer = "PayGuard calls the contact on file and the vendor enters their own PIN on the keypad.";
+  const answerInbound = vi.fn(async (_prompt: string) => answer);
+  const { inbound, relay } = await start({ llmAdapter: llm(answerInbound) });
+  await inbound(CALL_SID);
+  const ws = await relay();
+  for (const filler of ["Okay.", "Um, okay.", "Uh huh.", "Alright then.", "Hmm"]) {
+    ws.send({ type: "prompt", voicePrompt: filler, last: true });
+  }
+  ws.send({ type: "prompt", voicePrompt: question, last: true });
+  expect(await ws.token(0)).toBe(answer);
+  expect(answerInbound.mock.calls).toMatchObject([[question, expect.any(AbortSignal), expect.any(Function)]]);
+});
+
 test.each([
   "Done, your bank account has been updated.",
   "Your bank account is approved.",
